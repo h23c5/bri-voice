@@ -37,6 +37,8 @@ public class IconRail extends View {
 
     private float density;
     private float btn, step, topPad, labelBaseline, iconSz;
+    /** labeled mode: the icon sits above the caption, this is its y shift from the slot center */
+    private float iconInset;
     private boolean playing;
     /** 挤的时候只画图标不画文字，保证 8 个按钮都落在上半屏 */
     private boolean showLabel = true;
@@ -145,19 +147,54 @@ public class IconRail extends View {
         topPad = Math.min(dp(40f), Math.max(dp(10f), h * 0.06f));
         if (topPad > contentMax * 0.32f) topPad = contentMax * 0.32f;
         float avail = Math.max(0f, contentMax - topPad - dp(2f));
-        step = Math.min(dp(58f), avail / COUNT);
+
+        // v5（用户要求）：进入软件时先量一遍「加上文字标签会不会超出屏幕」——
+        // 不再用 step/btn 的经验阈值。带字时每个按钮至少要：图标 + 间距 + 文字高 + 上下留白，
+        // 再换算成 10 个槽位总共要占的高度，与这一屏真正可用的高度（上半屏封顶）比。
+        labelP.setTextSize(dp(9f));
+        Paint.FontMetrics fm = labelP.getFontMetrics();
+        float textH = fm.descent - fm.ascent;
+        float iconFull = dp(19f);
+        float btnNeedLabel = iconFull + dp(2.5f) + textH + dp(4f);
+        float stepNeedLabel = btnNeedLabel + dp(2f);       // btn <= step - 2
+        float needTotal = topPad + stepNeedLabel * COUNT;
+
+        // 横向同样要量：最长的一条标签必须落在轨道宽度里，才算「放得下」
+        float maxLabelW = 0f;
+        for (int i = 0; i < COUNT; i++) maxLabelW = Math.max(maxLabelW, labelP.measureText(labels[i]));
+        boolean widthOk = maxLabelW <= w - dp(4f);
+
+        showLabel = needTotal <= contentMax && widthOk && stepNeedLabel <= dp(58f);
+        if (showLabel) {
+            step = Math.min(dp(58f), Math.max(stepNeedLabel, avail / COUNT));
+        } else {
+            step = Math.min(dp(58f), avail / COUNT);
+        }
         if (step < dp(10f)) step = dp(10f);                // 不让按钮缩成一条线
         if (topPad + step * COUNT > contentMax) {          // 下限把内容顶出上半屏时反算
             step = Math.max(dp(7f), (contentMax - topPad) / COUNT);
         }
         btn = Math.min(Math.min(dp(46f), w - dp(8f)), step - dp(2f));
         if (btn < dp(8f)) btn = dp(8f);
-        showLabel = step >= dp(30f) && btn >= dp(24f);
+        // 上面是理想值；真正分到按钮后还要再确认一次，装不下就退回纯图标
+        boolean labelFits = showLabel && btn >= iconFull + dp(2.5f) + textH + dp(2f);
+        showLabel = labelFits;
         iconSz = Math.min(dp(19f), btn * (showLabel ? 0.62f : 0.80f));
         labelP.setTextSize(Math.min(dp(9f), btn * 0.26f));
-        labelBaseline = btn * 0.5f - dp(2f);
-        android.util.Log.i("BriVoice", "rail v4: h=" + h + " half=" + (int) contentMax
-                + " top=" + (int) topPad + " step=" + (int) step + " btn=" + (int) btn
+        if (showLabel) {
+            // 图标在上、文字在下，整块在按钮里居中（旧画法是图标居中、文字压在按钮下沿，小按钮会叠字）
+            float block = iconSz + dp(2.5f) + textH;
+            iconInset = iconSz * 0.5f - block * 0.5f;
+            labelBaseline = (-block * 0.5f + iconSz + dp(2.5f)) - fm.ascent;
+        } else {
+            iconInset = 0f;
+            labelBaseline = btn * 0.5f - dp(2f);
+        }
+        android.util.Log.i("BriVoice", "rail v5: h=" + h + " w=" + w + " half=" + (int) contentMax
+                + " top=" + (int) topPad + " avail=" + (int) avail
+                + " need=" + (int) stepNeedLabel + "*" + COUNT + "=" + (int) needTotal
+                + " textH=" + (int) (textH * 10) / 10f + " maxW=" + (int) maxLabelW
+                + " widthOk=" + widthOk + " -> step=" + (int) step + " btn=" + (int) btn
                 + " bottom=" + (int) (topPad + step * COUNT) + " label=" + showLabel);
     }
 
@@ -196,7 +233,7 @@ public class IconRail extends View {
                 c.drawRoundRect(r, dp(12f), dp(12f), pressP);
             }
             iconP.setColor(on ? Theme.ON_PRIMARY : Theme.TEXT);
-            drawIcon(c, i, cx, cy, on);
+            drawIcon(c, i, cx, cy + iconInset, on);
             if (showLabel) {
                 labelP.setColor(on ? Theme.ACCENT : Theme.TEXT_DIM);
                 c.drawText(labels[i], cx, cy + labelBaseline, labelP);

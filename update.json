@@ -1,9 +1,9 @@
 {
-  "versionCode": 112,
-  "versionName": "26H1128V3",
-  "apkUrl": "https://gitee.com/h23c5/bri-voice/releases/download/v26H1128V3/BriVoice-26H1128V3.apk",
-  "sha256": "02882baff4919bab0d42199e62d061de1f865311ccdcfb69ded523b5bd804e9a",
-  "size": 1219156,
-  "notes": "release 26H1128V3: the left rail now carries 10 buttons - 工具 (the tools menu moved out of 更多) and 调节 (workbench adjust mode). In adjust mode every basic gesture is swallowed and four accent dividers let you drag the rail width and the track-strip / piano-roll / tuning-lane boundaries; pressing 调节 again restores normal editing, the chosen split persists in SharedPreferences across restarts, and a long press resets it. Rail content stays inside the top half: 480dpi landscape bottom=498 of 1008 px (50.6 pct blank), 560dpi bottom=491 of 996 px. Verified on the emulator: two taps on the roll in adjust mode changed 0 pixels, the same two taps in normal mode added a note (7799 px + 3536 px change), drag moved strip 157->253 px, and the saved fractions 0.30929095/0.49633253/0.19437653 survived a cold start.",
-  "publishedAt": "2026-11-28 15:59:39"
+  "versionCode": 113,
+  "versionName": "26H1128V2.2",
+  "apkUrl": "https://gitee.com/h23c5/bri-voice/releases/download/v26H1128V2.2/BriVoice-26H1128V2.2.apk",
+  "sha256": "554810e627de2c5ec0e73a26b90da08a8607a42d3517dfef13ae3d788b673681",
+  "size": 1243732,
+  "notes": "release 26H1128V2.2: the left rail now decides its text captions by measuring, not by a size threshold. At startup it measures the caption font (ascent+descent), the icon box and the gaps, gets the height each labelled slot needs (38dp here), multiplies by the 10 buttons, adds the top pad, and compares that with the rail content cap (top half of the rail height, h times 0.50). It also measures the widest caption (28dp) against the rail width minus 4dp. If both fit the captions are drawn, icon above and text below, centred in the button; if not the rail goes icon-only and scales the icon to 80 percent of the button. Every decision prints a rail v5 log line. Measured: 480dpi landscape h=1008 need=114x10=1201 against half=504 gives label=false, bottom=498 (50.6 pct blank); 160dpi large screen h=1080 need=38x10=420 against half=540 gives label=true, step=49 btn=46 bottom=538 and all ten captions sit inside the rail.",
+  "publishedAt": "2026-11-28 16:16:29"
 }
