@@ -28,6 +28,17 @@ public class Renderer {
         public double masterGain = 0.85;
         public boolean breathSounds = true;
         public double tailSec = 0.25;
+        /**
+         * Post-render check: score every vowel segment against the voicebank's own
+         * measurements and re-render the ones that fall below {@link #confidenceFloor}
+         * with the sample-faithful path, keeping whichever version scores higher.
+         * Only packs that carry measured harmonic bands are verified.
+         */
+        public boolean verifyPronunciation = true;
+        /** below this score (0..1) a segment is regenerated */
+        public double confidenceFloor = 0.85;
+        /** true = follow the stored measured band only; no glide / synthetic envelope */
+        public boolean sampleFaithful = false;
     }
 
     /** resolved phoneme segment inside the output buffer */
@@ -70,6 +81,31 @@ public class Renderer {
     /** level trim for the measured fricative path: the settings slider scales it (1.0 = 100%) */
     public static float noiseGain = 1.0f;
 
+    /**
+     * Diagnostic only: the segment map of the last render ("sym:type:s0-s1|..."), so a probe can
+     * name the phoneme that was active at a transient. Never read by the synth itself.
+     */
+    static boolean GLIDE_LOGGED = false;
+
+    /** diagnostic: how many control blocks have gone through the diphthong glide */
+    public static volatile long glideHits = 0;
+    /** diagnostic: which glide rime was last seen, empty when none */
+    public static volatile String lastGlideSym = "";
+
+    public static volatile String lastSegMap = "";
+
+    /** diagnostics for the pronunciation check: lowest score, floor, regenerated segments */
+    public static volatile double lastMinConfidence = 1.0;
+    public static volatile int lastRegenerated = 0;
+    public static volatile double lastConfidenceFloor = 0.85;
+    public static volatile String lastScoreMap = "";
+    /** scores of the first pass, before any segment was regenerated */
+    public static volatile String lastScoreMapBefore = "";
+    /** the segment list of the last pass, so the confidence check can address the same spans */
+    static volatile ArrayList<Seg> lastSegs = null;
+    /** per-syllable score = exp(-mean|dB| / this); calibrated on faithful renders */
+    static final double SCORE_DB = 4.0;
+
     static double clamp(double v, double a, double b) { return v < a ? a : (v > b ? b : v); }
 
     static double param(Part p, String id, long tick, double dflt) {
@@ -89,8 +125,293 @@ public class Renderer {
      * filter and envelope sees the same history as a full render; only the work past the limit is
      * skipped. This is what lets playback start after the first second instead of the whole song.
      */
+    /** Copies one segment from {@code src}, crossfading 3 ms at both edges. */
+    static void splice(float[] dst, float[] src, int s0, int s1, int fs) {
+        int n = Math.min(Math.min(s1, dst.length), src.length);
+        if (s0 < 0) s0 = 0;
+        int fade = Math.max(1, (int) (0.003 * fs));
+        for (int i = s0; i < n; i++) {
+            double w = 1.0;
+            if (i - s0 < fade) w = (i - s0) / (double) fade;
+            else if (n - i < fade) w = (n - 1 - i) / (double) fade;
+            if (w < 0) w = 0;
+            dst[i] = (float) (dst[i] * (1.0 - w) + src[i] * w);
+        }
+    }
+
+    /**
+     * Renders the part and, when the voicebank carries measured bands, checks every sung vowel
+     * against the sample it was trained from.
+     *
+     * <p>The check is a two-pass A/B. Pass A is the normal render. Pass B is the same part with
+     * {@link Cfg#sampleFaithful}, i.e. the stored measurements only - no glide, no synthetic
+     * envelope - which is what this pack's samples sound like through this engine. Both passes
+     * are scored against the pack's own bands (mean shape error after removing level and tilt,
+     * mapped to 0..1). The per-segment confidence is {@code scoreA / scoreB}: 1.0 means the
+     * rendered syllable is as close to the recording as the sample-driven path gets, and the
+     * floor drops the enhanced take for that span when it drifts away. A low raw score on both
+     * passes means the stored band itself is the problem, and the segment is reported as
+     * unrepairable instead of being silently re-rendered.</p>
+     */
     public static float[] renderPart(Song song, Part part, VoiceModel vm, Cfg cfg, int limitFrames) {
+        float[] a = renderPass(song, part, vm, cfg, limitFrames);
+        ArrayList<Seg> segs = lastSegs;
+        lastRegenerated = 0;
+        lastMinConfidence = 1.0;
+        lastRepaired = 0;
+        lastUnrepairable = 0;
+        lastConfidenceFloor = cfg.confidenceFloor;
+        lastScoreMap = "";
+        lastDiffMap = "";
+        lastScoreMapBefore = "";
+        if (!cfg.verifyPronunciation || segs == null || segs.isEmpty()) return a;
+        if (vm.harmonics == null || vm.harmonics.isEmpty()) return a;
+        setScale(vm.formantScale);
         final int fs = cfg.sampleRate;
+        double[] scoreA = new double[segs.size()];
+        boolean anyScored = false;
+        boolean enhanced = vm.neuralEnabled;
+        for (int i = 0; i < segs.size(); i++) {
+            scoreA[i] = segScore(a, segs.get(i), vm, fs);
+            if (scoreA[i] >= 0) anyScored = true;
+            if (segs.get(i).ph != null && segs.get(i).ph.glideTo != null) enhanced = true;
+        }
+        // Only a part where the enhancement actually does something is worth the second render:
+        // a plain part renders identically in both modes, so the check would cost 2x for nothing.
+        if (!anyScored || !enhanced) return a;
+        // pass B: the same song with the measured bands only = this pack's sample reference
+        boolean saved = cfg.sampleFaithful;
+        cfg.sampleFaithful = true;
+        float[] b;
+        try { b = renderPass(song, part, vm, cfg, limitFrames); }
+        finally { cfg.sampleFaithful = saved; }
+        ArrayList<Seg> segsB = lastSegs;
+        if (segsB == null || segsB.size() != segs.size()) return a;
+        double[] conf = new double[segs.size()];
+        StringBuilder sm = new StringBuilder(), dm = new StringBuilder();
+        for (int i = 0; i < segs.size(); i++) {
+            Seg sg = segs.get(i);
+            if (scoreA[i] < 0) { conf[i] = -1; continue; }
+            double ref = segScore(b, sg, vm, fs);
+            conf[i] = (ref > 0.05) ? clamp(scoreA[i] / ref, 0, 1) : scoreA[i];
+            if (sm.length() > 0) sm.append('|');
+            sm.append(sg.ph.sym).append(':').append(String.format(java.util.Locale.US, "%.3f", conf[i]));
+            if (dm.length() > 0) dm.append('|');
+            dm.append(sg.ph.sym).append(':')
+              .append(String.format(java.util.Locale.US, "%.3f", scoreA[i])).append('/')
+              .append(String.format(java.util.Locale.US, "%.3f", ref));
+        }
+        lastScoreMap = sm.toString();
+        lastDiffMap = dm.toString();
+        for (int i = 0; i < segs.size(); i++) {
+            if (conf[i] < 0) continue;
+            lastMinConfidence = Math.min(lastMinConfidence, conf[i]);
+            if (conf[i] >= cfg.confidenceFloor) continue;
+            Seg sg = segs.get(i);
+            if (scoreA[i] < 0.30) {
+                // both takes are far from the stored band: the sample itself does not carry this
+                // syllable, and re-rendering cannot invent it. Report instead of faking a fix.
+                lastUnrepairable++;
+                continue;
+            }
+            splice(a, b, sg.s0, sg.s1, fs);
+            lastRegenerated++;
+            conf[i] = 1.0;
+        }
+        lastRepaired = lastRegenerated;
+        lastScoreMap = sm.toString();
+        return a;
+    }
+
+    /** diagnostic: mean |dB| distance per scored segment, as sym:dB */
+    public static volatile String lastDiffMap = "";
+    /** diagnostic: fraction of output samples where the measured-harmonic path dominates */
+    public static volatile double lastHarmonicFraction = 0.0;
+    /** segments replaced by the sample-faithful take */
+    public static volatile int lastRepaired = 0;
+    /** segments whose stored sample is itself too far from either take to repair */
+    public static volatile int lastUnrepairable = 0;
+
+    /**
+     * Confidence that a rendered vowel still sounds like the voicebank's own measurement of
+     * it. Both sides are sampled at the harmonics of the local f0 (the pack's curves are
+     * harmonic magnitudes, so sampling between harmonics would just read the noise floor) and
+     * compared after normalising each to its own peak. A glide rime is compared twice: the
+     * first window against the onset vowel's band, the last window against the off-glide
+     * vowel's band - that is the trajectory the rime is supposed to follow.
+     *
+     * @return 0..1, or -1 when the pack carries no measurement for this symbol
+     */
+    static double segScore(float[] x, Seg sg, VoiceModel vm, int fs) { return segScore(x, sg, vm, fs, null); }
+
+    static double segScore(float[] x, Seg sg, VoiceModel vm, int fs, double[] diffOut) {
+        PhonemeDef ph = sg.ph;
+        if (ph == null) return -1;
+        if (ph.type != PhonemeDef.T_VOWEL && ph.type != PhonemeDef.T_GLIDE) { skip(ph.sym, "type"); return -1; }
+        VoiceModel.HarmonicBand[] own = vm.harmonics.get(ph.sym);
+        boolean glides = ph.glideTo != null && ph.glideFrom != null;
+        if (own == null && glides && (vm.bandFor(ph.glideFrom, 220, 0.5) == null
+                || vm.bandFor(ph.glideTo, 220, 0.5) == null)) { skip(ph.sym, "endpoint"); return -1; }
+        // a glide rime may have no stored band of its own: the two endpoint vowels are the
+        // sample it has to match, so require those instead
+        if (own == null && !glides) { skip(ph.sym, "noband"); return -1; }
+        if (sg.s1 - sg.s0 < fs / 25) return -1;
+        double[] grid = vm.harmonicFreqs;
+        double d;
+        int n = 0;
+        if (glides) {
+            VoiceModel.HarmonicBand from = vm.bandFor(ph.glideFrom, 220, 0.5);
+            VoiceModel.HarmonicBand to = vm.bandFor(ph.glideTo, 220, 0.5);
+            VoiceModel.HarmonicBand fb = from != null ? from : (own != null ? own[own.length / 2] : null);
+            VoiceModel.HarmonicBand tb = to != null ? to : (own != null ? own[own.length / 2] : null);
+            if (fb == null || tb == null) { skip(ph.sym, "fb"); return -1; }
+            double da = harmDist(x, sg, 0.22, fb, 0.22, grid, fs);
+            double db = harmDist(x, sg, 0.82, tb, 0.82, grid, fs);
+            if (da < 0 && db < 0) { skip(ph.sym, "d" + da + "," + db); return -1; }
+            d = (da < 0) ? db : ((db < 0) ? da : 0.5 * da + 0.5 * db);
+        } else {
+            double da = harmDist(x, sg, 0.25, own[own.length / 2], 0.25, grid, fs);
+            double db = harmDist(x, sg, 0.80, own[own.length / 2], 0.80, grid, fs);
+            if (da < 0 && db < 0) { skip(ph.sym, "d" + da + "," + db); return -1; }
+            d = (da < 0) ? db : ((db < 0) ? da : 0.4 * da + 0.6 * db);
+        }
+        if (diffOut != null) diffOut[0] = d;
+        return clamp(1.0 - d / 20.0, 0.0, 1.0);
+    }
+
+    static double goertzel(float[] x, int a, int b, double f, int fs) {
+        double w = 2 * Math.PI * f / Math.max(8000, fs), cw = Math.cos(w);
+        double s1 = 0, s2 = 0;
+        for (int i = a; i < b && i < x.length; i++) {
+            double s0 = x[i] + 2 * cw * s1 - s2;
+            s2 = s1; s1 = s0;
+        }
+        return Math.sqrt(Math.max(0, s1 * s1 + s2 * s2 - 2 * cw * s1 * s2)) / Math.max(1, b - a);
+    }
+
+    /** mean |dB| between the rendered harmonics of one window and the stored band, both peak-normalised */
+    public static volatile String lastSkip = "";
+
+    static void skip(String sym, String why) { lastSkip += sym + ":" + why + "|"; }
+
+    static double vmScale = 1.0;
+
+    static void setScale(double s) { vmScale = s; }
+
+    static double harmDist(float[] x, Seg sg, double centreP,
+                           VoiceModel.HarmonicBand band, double pos, double[] grid, int fs) {
+        if (band == null || grid == null || grid.length < 4) return -1;
+        int len = sg.s1 - sg.s0;
+        int wl = Math.min((int) (0.045 * fs), Math.max(1, len - 1));
+        int c = sg.s0 + (int) (len * centreP);
+        int a = c - wl / 2, b = a + wl;
+        if (a < sg.s0) { a = sg.s0; b = a + wl; }
+        if (b > sg.s1) { b = sg.s1; a = Math.max(sg.s0, b - wl); }
+        if (b > x.length) b = x.length;
+        if (b - a < fs / 100) return -1;
+        double f0 = estF0(x, a, b, fs);
+        if (f0 < 60 || f0 > 500) return -1;
+        int K = (int) (4000.0 / f0);
+        if (K > 30) K = 30;
+        if (K < 6) return -1;
+        double[] raw = band.curveAt(pos, new double[grid.length]);
+        // the renderer warps every measured envelope by the singer's formantScale before it
+        // becomes the harmonic table; comparing with the unwarped curve would report the warp
+        // (up to 8 dB at 3 kHz) as a pronunciation error
+        if (Math.abs(vmScale - 1.0) > 1e-6)
+            raw = warpEnvelope(grid, raw, vmScale, new double[grid.length]);
+        double[] bandDb = new double[K];
+        double[] sigDb = new double[K];
+        for (int k = 0; k < K; k++) {
+            double f = (k + 1) * f0;
+            double amp = goertzel(x, a, b, f, fs);
+            sigDb[k] = 20.0 * Math.log10(amp + 1e-9);
+            int i = 0;
+            while (i + 1 < grid.length && grid[i + 1] < f) i++;
+            if (f <= grid[0]) bandDb[k] = raw[0];
+            else if (i + 1 >= grid.length) bandDb[k] = raw[grid.length - 1];
+            else {
+                double lo = grid[i], hi = grid[i + 1];
+                double w = hi > lo ? (f - lo) / (hi - lo) : 0;
+                bandDb[k] = raw[i] + (raw[i + 1] - raw[i]) * w;
+            }
+        }
+        double ms = max(sigDb), mb = max(bandDb);
+        // Only bins the recording itself puts above its noise floor: a band that is 40 dB
+        // below its peak is silence in the sample, and the renderer's aspiration noise
+        // legitimately fills it - comparing there would measure the noise, not the vowel.
+        double sAcc = 0, bAcc = 0;
+        int n = 0;
+        for (int k = 0; k < K; k++) {
+            double f = (k + 1) * f0;
+            if (f < 250 || f > 3500) continue;
+            if (bandDb[k] - mb < -30.0) continue;
+            sAcc += sigDb[k] - ms;
+            bAcc += bandDb[k] - mb;
+            n++;
+        }
+        if (n < 4) return -1;
+        double sMean = sAcc / n, bMean = bAcc / n;
+        // Fit (and remove) an offset plus a dB/octave tilt: the renderer legitimately applies a
+        // BRI tilt above 1 kHz, and the recorded band carries its own mic response. What is
+        // left is the SHAPE - where the formants are - which is what "same vowel" means.
+        double sx = 0, sy = 0, sxx = 0, sxy = 0;
+        for (int k = 0; k < K; k++) {
+            double f = (k + 1) * f0;
+            if (f < 250 || f > 3500) continue;
+            if (bandDb[k] - mb < -30.0) continue;
+            double lx = Math.log(f / 1000.0) / Math.log(2.0);
+            double y = (sigDb[k] - ms - sMean) - (bandDb[k] - mb - bMean);
+            sx += lx; sy += y; sxx += lx * lx; sxy += lx * y;
+        }
+        double den = n * sxx - sx * sx;
+        double slope = den > 1e-9 ? (n * sxy - sx * sy) / den : 0.0;
+        double inter = (sy - slope * sx) / n;
+        double sum = 0;
+        int cnt = 0;
+        for (int k = 0; k < K; k++) {
+            double f = (k + 1) * f0;
+            if (f < 250 || f > 3500) continue;
+            if (bandDb[k] - mb < -30.0) continue;
+            double lx = Math.log(f / 1000.0) / Math.log(2.0);
+            double resid = ((sigDb[k] - ms - sMean) - (bandDb[k] - mb - bMean))
+                    - (inter + slope * lx);
+            sum += Math.abs(resid);
+            cnt++;
+        }
+        return cnt == 0 ? -1 : sum / cnt;
+    }
+
+    static double max(double[] v) {
+        double m = -1e9;
+        for (double x : v) if (x > m) m = x;
+        return m;
+    }
+
+    /** autocorrelation f0 of one window: strongest peak in 60..500 Hz */
+    static double estF0(float[] x, int a, int b, int fs) {
+        int n = Math.min(b - a, fs / 10);
+        if (n < 256) return 0;
+        int lo = (int) (fs / 400.0), hi = (int) (fs / 70.0);
+        if (hi > n / 2) hi = n / 2;
+        double best = 0;
+        int bestLag = 0;
+        for (int lag = lo; lag <= hi; lag++) {
+            double s = 0, e1 = 0, e2 = 0;
+            for (int i = 0; i + lag < n; i++) {
+                double u = x[a + i], v = x[a + i + lag];
+                s += u * v; e1 += u * u; e2 += v * v;
+            }
+            if (e1 < 1e-9 || e2 < 1e-9) continue;
+            double c = s / Math.sqrt(e1 * e2);
+            if (c > best) { best = c; bestLag = lag; }
+        }
+        return bestLag > 0 ? (double) fs / bestLag : 0;
+    }
+
+    static float[] renderPass(Song song, Part part, VoiceModel vm, Cfg cfg, int limitFrames) {
+        final int fs = cfg.sampleRate;
+        fallbackSegments = 0;
         // The synthesis writes at ABSOLUTE times: buffer index 0 is song tick 0, and every segment,
         // control-curve lookup and note comparison below works in absolute ticks. Mixing in the part
         // start here (as an earlier version did) shifted the control curves and the pitch read by
@@ -126,7 +447,12 @@ public class Renderer {
         if (notes.isEmpty()) return out;
 
         ArrayList<Seg> segs = buildSegments(song, part, notes, vm, fs);
+        lastSegs = segs;
         if (segs.isEmpty()) return out;
+        StringBuilder sm = new StringBuilder();
+        for (Seg s : segs) sm.append(s.ph.sym).append(':').append(s.ph.type).append(':')
+                .append(s.s0).append('-').append(s.s1).append('|');
+        lastSegMap = sm.toString();
 
         final int ctlStep = Math.max(1, (int) (fs * CTRL_MS / 1000.0));
         final int ctlN = n / ctlStep + 2;
@@ -167,10 +493,28 @@ public class Renderer {
             hv.setSampleRate(fs);
             hv.reset();
         }
+        // A nasal coda lives only in the measured band: Mandarin writes the rime as one phoneme
+        // (a_n), so if the bank trained that rime from the plain vowel there is no coda left and
+        // "shan" is sung as "sha". This pack measured exactly that (a_n identical to a, 0.0 dB), so
+        // the anti-resonance goes back on the SIGNAL. It has to be the signal, not the envelope grid:
+        // HarmonicVoice normalises every table to a fixed RMS, which undid most of an envelope notch
+        // and pushed the peak from 0.136 to 0.478 (a much louder, peaky vowel).
+        NasalNotch nasalEq = null;
+        double nasalMix = 0.0, nasalTarget = 0.0;
+        final double nasalCoef = 1.0 - Math.exp(-1.0 / (0.012 * fs));
+        String nasalSym = "";
+        if (hv != null) {
+            nasalEq = new NasalNotch(fs);
+            nasalEq.set(1100.0, 1.0, -18.0);
+        }
         double hw = 0;                                  // 0 = formant path, 1 = harmonic path
+        long hwHi = 0;
         double[] envMix = (hv != null) ? new double[vm.harmonicFreqs.length] : null;
         double[] curveA = (hv != null) ? new double[vm.harmonicFreqs.length] : null;
         double[] curveB = (hv != null) ? new double[vm.harmonicFreqs.length] : null;
+        double[] curveC = (hv != null) ? new double[vm.harmonicFreqs.length] : null;
+        double[] curveD = (hv != null) ? new double[vm.harmonicFreqs.length] : null;
+        double[] curveE = (hv != null) ? new double[vm.harmonicFreqs.length] : null;
         double seqGain = 1.0;      // measured intra-note level swell of the stored frame sequence
         double prevF0 = 0.0;       // previous frame pitch, the sampled model needs it as context
         // octaves above 1 kHz for every grid point, so BRI can tilt the measured spectrum
@@ -244,6 +588,23 @@ public class Renderer {
                 } else {
                     blend(cur, null, 0, vm, fmT, bwT);
                 }
+                // A diphthong must move: its stored formants are only the centroid of
+                // the rime, so without this the cascade sits still and "ai" is sung as
+                // one long "a". Same windows as the measured path below.
+                if (cur.glideTo != null && !cfg.sampleFaithful) {
+                    glideHits++;
+                    lastGlideSym = cur.sym;
+                    double gp = curvePos(sg, i, fs);
+                    double gwF = glideFromW(gp), gwT = glideToW(gp);
+                    PhonemeDef df = (cur.glideFrom != null) ? PhonemeTable.getOrDefault(cur.glideFrom) : null;
+                    PhonemeDef dt = PhonemeTable.getOrDefault(cur.glideTo);
+                    for (int k = 0; k < 5; k++) {
+                        double base = fmT[k];
+                        fmT[k] = base * (1 - gwF - gwT)
+                                + ((df != null) ? formantOf(df, k, vm) * gwF : 0)
+                                + formantOf(dt, k, vm) * gwT;
+                    }
+                }
                 for (int k = 0; k < 5; k++) {
                     fm[k] += (fmT[k] - fm[k]) * smoothCtl;
                     bw[k] += (bwT[k] - bw[k]) * smoothCtl;
@@ -268,14 +629,31 @@ public class Renderer {
                 ff.setFricBand(0, Math.max(150, cur.noiseFc), Math.max(100, cur.noiseBw),
                         cur.type == PhonemeDef.T_STOP ? 6.0 : 1.0);
                 ff.setTilt(clamp((0.5 - pv[2] + vm.tiltBias + npBright) * 0.6, -1, 1));
+                // the formant fallback needs the nasal zero too: without it a coda that the bank did
+                // not measure is sung as a plain oral vowel on the generic path as well
+                ff.setZero(0, 0, 0);
 
                 if (hv != null) {
                     // pick the measured band closest to the note's f0 for this phoneme (and the next one
                     // while we are inside the transition window), then blend the two spectra
                     // position inside this phoneme segment, used both by the measured frame
-                    // sequence and by the experimental neural envelope
-                    double segPos = (sg.s1 > sg.s0) ? (i - sg.s0) / (double) (sg.s1 - sg.s0) : 0.0;
-                    if (segPos < 0) segPos = 0; else if (segPos > 1) segPos = 1;
+                    // sequence and by the experimental neural envelope. Transient-preserving: the
+                    // onset and the release keep an absolute duration, only the steady part takes
+                    // the note length (see curvePos).
+                    double segPos = curvePos(sg, i, fs);
+                    if (cur.nasalZero > 0.01) {
+                        if (!cur.sym.equals(nasalSym)) {
+                            nasalSym = cur.sym;
+                            nasalEq.set(nasalZeroHz(cur.sym), 1.0, -18.0);
+                        }
+                        // the vowel is mildly nasalised, the coda is fully nasal. nasalZero alone
+                        // halves the effect (a_n is 0.5), and at half mix the notch measured only
+                        // 2 dB, so the amount is normalised to 1 for any measured nasal rime.
+                        double amt = clamp(cur.nasalZero * 2.0, 0, 1);
+                        nasalTarget = amt * (0.35 + 0.65 * segPos * segPos);
+                    } else {
+                        nasalTarget = 0.0;
+                    }
                     VoiceModel.HarmonicBand b1 = neuralBand(vm, cur.sym, f0, pv[8], segPos);
                     if (b1 == null) b1 = vm.bandFor(cur.sym, f0, pv[8]);
                     VoiceModel.HarmonicBand b2 = null;
@@ -321,11 +699,37 @@ public class Renderer {
                         double tiltDb = (pv[2] - 0.5) * 12.0 + vm.tiltBias * 6.0 + npBright * 18.0;
                         double[] c1 = (b1 != null) ? b1.curveAt(segPos, curveA) : null;
                         double[] c2 = (b2 != null) ? b2.curveAt(segPos, curveB) : null;
+                        boolean gliding = cur.glideTo != null && c1 != null;
+                        if (gliding) {
+                            glideHits++;
+                            lastGlideSym = cur.sym;
+                        }
                         for (int k = 0; k < len; k++) {
                             double d1 = (c1 != null) ? c1[k] : ((c2 != null) ? c2[k] : -90.0);
                             double d2 = (c2 != null) ? c2[k] : d1;
                             envMix[k] = d1 + (d2 - d1) * w2;
                             if (tiltDb != 0.0 && octAbove1k != null) envMix[k] += tiltDb * octAbove1k[k];
+
+                        }
+                        // The bank stores one static centroid per diphthong rime, and the
+                        // measured curves of these rimes measured within 4 dB of their first
+                        // vowel (ai vs a), so the stored band cannot carry the movement at all.
+                        // The rime's formant trajectory does: F1/F2 walk from the onset vowel
+                        // to the off-glide vowel and the envelope follows them.
+                        if (gliding && cfg.sampleFaithful) gliding = false;
+                        if (gliding) {
+                            if (!GLIDE_LOGGED) {
+                                GLIDE_LOGGED = true;
+                                android.util.Log.i("V4Tune", "diphthong glide active: sym=" + cur.sym
+                                        + " from=" + cur.glideFrom + " to=" + cur.glideTo);
+                            }
+                            // only the off-glide half is rebuilt: the onset keeps the bank's own
+                            // measured colour (rebuilding it too made "ai" start further from "a")
+                            double g = 0.85 * smooth01((segPos - 0.15) / 0.75);
+                            if (g > 0.001) {
+                                diphthongEnvelope(cur, segPos, vm.harmonicFreqs, curveE, vm);
+                                for (int k = 0; k < len; k++) envMix[k] = envMix[k] * (1.0 - g) + curveE[k] * g;
+                            }
                         }
                         double lvlDb = (b1 != null) ? b1.levelAt(segPos) : 0.0;
                         if (lvlDb > 6.0) lvlDb = 6.0; else if (lvlDb < -6.0) lvlDb = -6.0;
@@ -336,8 +740,14 @@ public class Renderer {
                                         warpEnvelope(vm.harmonicFreqs, envMix, vm.formantScale, envWarp),
                                         voicedCur, seqGain * FRAME_GAIN);
                             } else {
-                                // this phoneme was never measured: sing it with the formant path
+                                // this phoneme was never measured: sing it with the formant path.
+                                // V4 treats the same situation as an event worth reporting ("General
+                                // VQM configuration will be used for this singer"): a voicebank that
+                                // silently sings half its syllables with the generic model is
+                                // indistinguishable from one that measured everything, so the
+                                // fallback leaves a trace that the wizard and the logs can show.
                                 fv.clear();
+                                noteFallback(cur.sym);
                             }
                         }
                         // an unvoiced consonant the bank measured: shape the noise with that spectrum
@@ -479,6 +889,11 @@ public class Renderer {
                 if (hv != null) hv.sample();   // keep the phase running so the fade-in is seamless
             }
             if (eq != null) y = eq.filter(y);
+            nasalMix += (nasalTarget - nasalMix) * nasalCoef;
+            if (nasalEq != null) {
+                float yn = nasalEq.process(y);
+                if (nasalMix > 1e-4) y = (float) (y * (1.0 - nasalMix) + yn * nasalMix);
+            }
             double env = envelope(sg, i, fs);
             double g = env * dyn * cur.gain * vm.gain;
             if (hv != null) g *= (1.0 - hw) + hw * seqGain;   // measured swell only while the real frames drive it
@@ -491,6 +906,12 @@ public class Renderer {
             // below is re-scaled so the consonant sits at the same place under the vowel as before.
             switch (cur.type) {
                 case PhonemeDef.T_FRIC:
+                    // v26H1128V5: /s/ measured 5.1 dB ABOVE the vowel body (sa), /c/ 3.4 dB - an
+                    // "unexpected burst" in front of every sibilant syllable. A sung sibilant sits
+                    // under the vowel, so the fricative share is cut; the affricate below keeps its
+                    // own value because zha/cha measured -5.0/-2.9 dB and do not need it.
+                    g *= 1.2 * vm.consonantGain;
+                    break;
                 case PhonemeDef.T_AFFRIC:
                     g *= 1.9 * vm.consonantGain;
                     break;
@@ -524,8 +945,10 @@ public class Renderer {
                         break;
                 }
             }
+            if (hw > 0.5) hwHi++;
             out[i] = (float) (y * g);
         }
+        lastHarmonicFraction = n > 0 ? hwHi / (double) n : 0.0;
 
         if (cfg.breathSounds && vm.breathSoundAmount > 0.01) addBreathSounds(out, segs, fs, vm);
 
@@ -890,6 +1313,179 @@ public class Renderer {
 
     static double dbGain(double dyn) {
         return Math.pow(10, ((dyn - 64.0) * 0.30) / 20.0);
+    }
+
+    /** segments of the current render that had no measured frames (formant fallback) */
+    public static volatile int fallbackSegments = 0;
+    /** distinct phoneme symbols that fell back during this process, comma separated */
+    public static volatile String fallbackSymbols = "";
+    private static final java.util.LinkedHashSet<String> FALLBACK_SEEN = new java.util.LinkedHashSet<>();
+
+    /** Records one phoneme that had to be sung by the generic formant model. */
+    private static void noteFallback(String sym) {
+        fallbackSegments++;
+        if (sym == null || sym.isEmpty()) return;
+        synchronized (FALLBACK_SEEN) {
+            if (FALLBACK_SEEN.contains(sym) || FALLBACK_SEEN.size() >= 24) return;
+            FALLBACK_SEEN.add(sym);
+            StringBuilder b = new StringBuilder();
+            for (String x : FALLBACK_SEEN) { if (b.length() > 0) b.append(','); b.append(x); }
+            fallbackSymbols = b.toString();
+            android.util.Log.w("BriVoice", "render fallback: no measured frames for " + sym
+                    + " (" + FALLBACK_SEEN.size() + " symbols without data)");
+        }
+    }
+
+    /** absolute length of the onset, seconds */
+    private static final double CURVE_ATK_SEC = 0.024;
+    /** absolute length of the release, seconds */
+    private static final double CURVE_REL_SEC = 0.055;
+    /** share of the measured curve that belongs to the onset */
+    private static final double CURVE_ATK_FRAC = 0.22;
+    /** share of the measured curve that belongs to the release */
+    private static final double CURVE_REL_FRAC = 0.30;
+
+    /**
+     * Where inside the phoneme's measured curve we are, in [0,1].
+     *
+     * <p>VOCALOID's stretch stage is a phase vocoder with KeepAttacks / KeepReleases (the DSE4
+     * TimeStretchSpec* knobs), i.e. the onset and the release hold their own duration while the
+     * steady part absorbs the note length. Mapping the stored curve linearly across the whole
+     * segment does the opposite: a four-times-longer note also gets a four-times-slower onset,
+     * which measured 10.6 ms rise at a 0.13 s note and 78.8 ms at 1.0 s, and smeared the initial
+     * consonant over the whole note. Here the first CURVE_ATK_FRAC of the curve is spent in
+     * CURVE_ATK_SEC and the last CURVE_REL_FRAC in CURVE_REL_SEC; the middle stretches. The
+     * mapping is piecewise linear and monotone, so nothing steps at the joins.</p>
+     */
+    /**
+     * Anti-resonance of a nasal rime, in Hz. The dental/alveolar coda (a_n, @_n, i_n ...) puts its
+     * zero near 1.1 kHz; the velar one (AN, iN, @N ...) near 2.2 kHz.
+     */
+    static double nasalZeroHz(String sym) {
+        if (sym == null) return 1100.0;
+        if (sym.endsWith("N")) return 2200.0;
+        return 1100.0;
+    }
+
+    /**
+     * One fixed peaking notch. The depth is applied by cross-fading the wet path against the dry one,
+     * so the biquad coefficients never change while it is audible (a coefficient jump on a filter
+     * holding energy is itself a click, which is what the earlier EqFilter attempt produced).
+     */
+    static final class NasalNotch {
+        private double b0 = 1, b1 = 0, b2 = 0, a1 = 0, a2 = 0;
+        private double x1, x2, y1, y2;
+
+        private final double sr;
+
+        NasalNotch(double fs) {
+            sr = fs;
+        }
+
+        /** RBJ peaking EQ with a negative gain. */
+        void set(double freq, double q, double gainDb) {
+            double A = Math.pow(10.0, gainDb / 40.0);
+            double w = 2 * Math.PI * Math.max(60.0, freq) / sr;
+            double alpha = Math.sin(w) / (2 * Math.max(0.2, q));
+            double cw = Math.cos(w);
+            double a0 = 1 + alpha / A;
+            b0 = (1 + alpha * A) / a0;
+            b1 = (-2 * cw) / a0;
+            b2 = (1 - alpha * A) / a0;
+            a1 = (-2 * cw) / a0;
+            a2 = (1 - alpha / A) / a0;
+        }
+
+        float process(float in) {
+            double x = in;
+            double y = b0 * x + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2;
+            x2 = x1; x1 = x;
+            y2 = y1; y1 = y;
+            return (float) y;
+        }
+    }
+
+    /**
+     * Builds the harmonic envelope of a diphthong from its formant trajectory.
+     * The measured band of a rime is only its centroid, so it has no movement to
+     * give; these formants are the ones in {@link PhonemeTable} and they are
+     * walked from the onset vowel to the off-glide vowel, which is the cue that
+     * separates "ai" from a long "a".
+     */
+    static void diphthongEnvelope(PhonemeDef cur, double p, double[] grid, double[] out, VoiceModel vm) {
+        double wT = smooth01((p - 0.15) / 0.85);
+        double wF = 0.60 * (1.0 - smooth01(p / 0.50));
+        PhonemeDef df = (cur.glideFrom != null) ? PhonemeTable.getOrDefault(cur.glideFrom) : null;
+        PhonemeDef dt = PhonemeTable.getOrDefault(cur.glideTo);
+        double[] f = new double[5], bw = new double[5];
+        for (int k = 0; k < 5; k++) {
+            double base = formantOf(cur, k, vm);
+            f[k] = base * (1 - wF - wT)
+                    + ((df != null) ? formantOf(df, k, vm) * wF : 0)
+                    + ((dt != null) ? formantOf(dt, k, vm) * wT : 0);
+            bw[k] = bwOf(cur, k);
+        }
+        double[] amp = {1.0, 0.85, 0.55, 0.3, 0.18};
+        double peak = -1e9;
+        for (int i = 0; i < grid.length; i++) {
+            double src = -12.0 * (Math.log(grid[i] / 100.0) / Math.log(2.0));
+            double env = 0;
+            for (int k = 0; k < 5; k++) {
+                double d = (grid[i] - f[k]) / Math.max(60.0, bw[k] * 0.5);
+                env += amp[k] / (1.0 + 4.0 * d * d);
+            }
+            double v = src + 20.0 * Math.log10(env + 1e-9);
+            out[i] = v;
+            if (v > peak) peak = v;
+        }
+        for (int i = 0; i < grid.length; i++) out[i] -= peak;
+    }
+
+    /**
+     * How much of a diphthong's onset vowel is mixed in at rime position p.
+     * The onset window and the off-glide window do not overlap, so a two-target
+     * rime is sung onset vowel -> stored centroid -> off-glide vowel, which is
+     * what makes "ai" audibly different from a long "a".
+     */
+    static double smooth01(double u) {
+        if (u <= 0) return 0;
+        if (u >= 1) return 1;
+        return u * u * (3 - 2 * u);
+    }
+
+    static double glideFromW(double p) {
+        double u = clamp(p / 0.50, 0, 1);
+        return 0.70 * (1.0 - u * u * (3 - 2 * u));
+    }
+
+    /** How much of the off-glide vowel is mixed in at rime position p. */
+    static double glideToW(double p) {
+        double u = clamp((p - 0.45) / 0.55, 0, 1);
+        return 0.85 * u * u * (3 - 2 * u);
+    }
+
+    static double curvePos(Seg sg, int i, int fs) {
+        int len = sg.s1 - sg.s0;
+        if (len <= 0) return 0.0;
+        double d = len / (double) fs;
+        double t = (i - sg.s0) / (double) fs;
+        if (t <= 0) return 0.0;
+        if (t >= d) return 1.0;
+        double atk = Math.min(CURVE_ATK_SEC, d * 0.45);
+        double rel = Math.min(CURVE_REL_SEC, d * 0.45);
+        if (t < atk && atk > 1e-6) return CURVE_ATK_FRAC * (t / atk);
+        if (t > d - rel && rel > 1e-6) {
+            double u = (d - t) / rel;
+            if (u > 1.0) u = 1.0;
+            return 1.0 - CURVE_REL_FRAC * u;
+        }
+        double mid = d - atk - rel;
+        if (mid <= 1e-6) {
+            double u = (t - atk) / Math.max(1e-6, d - atk);
+            return CURVE_ATK_FRAC + (1.0 - CURVE_ATK_FRAC - CURVE_REL_FRAC) * clamp(u, 0, 1);
+        }
+        double u = (t - atk) / mid;
+        return CURVE_ATK_FRAC + (1.0 - CURVE_ATK_FRAC - CURVE_REL_FRAC) * clamp(u, 0, 1);
     }
 
     static double envelope(Seg sg, int i, int fs) {

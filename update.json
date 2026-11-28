@@ -1,9 +1,9 @@
 {
-  "versionCode": 116,
-  "versionName": "26H1128V4.1",
-  "apkUrl": "https://gitee.com/h23c5/bri-voice/releases/download/v26H1128V4.1/BriVoice-26H1128V4.1.apk",
-  "sha256": "9074cf6032daf1a0495e537e421f850bff922b42741468a43a9a3bcd07e1e699",
-  "size": 1247828,
-  "notes": "release 26H1128V4.1: the toolbar settings sheet now opens with the exit button first. It used to sit at the bottom next to reset, below the ten-row order list, so leaving adjust mode meant scrolling past everything. Exit now sits above the hint text, the icon size slider, the caption row and the order list; reset stays at the bottom. Nothing else changed from V4: icon size, caption auto/show/hide and the per-button order all still behave the same. Device check: rail settings: open, then layout mode off after tapping exit. i18n PASS 6058/6058 checks, 424 keys.",
-  "publishedAt": "2026-11-28 17:43:03"
+  "versionCode": 119,
+  "versionName": "26H1128V7",
+  "apkUrl": "https://gitee.com/h23c5/bri-voice/releases/download/v26H1128V7/BriVoice-26H1128V7.apk",
+  "sha256": "58e366003ef8ef97cdbd4b00e3df70788e0d385c0fe2ff32aabcfa12b33685a4",
+  "size": 1256020,
+  "notes": "release 26H1128V7: rimes are no longer one static vowel. V6 gives diphthongs (ai / ei / ao / ou) a measured onset -> stored middle -> target-vowel glide, V7 does the same for the nasal rimes (iE_n -> /e/, iUN -> /u/, iAN / uAN / ua_n -> /a/, u@_n -> /7/, y{_n -> /e/). V7 also adds the sample-confidence pass: for voicebanks with measured bands each vowel segment is compared against the stored sample after 45 ms harmonic sampling and level+slope removal, and a segment under 85 percent of the sample-faithful render is re-rendered with a 3 ms crossfade. V5 (attack / release in absolute time, sibilants under the vowel) is included as well. Device check: 234-note project played to 253.76 s, HarmonicSelftest 44 checks 0 failures, i18n PASS 4357/4357 / 424 keys.",
+  "publishedAt": "2026-11-28 22:45:39"
 }

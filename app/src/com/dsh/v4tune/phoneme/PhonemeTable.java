@@ -171,6 +171,23 @@ public final class PhonemeTable {
     vowel("iAU",  475, 1670, 2730, 3450, 4400); // iao = i -> a -> u
     vowel("i@U",  370, 1730, 2700, 3400, 4400); // iu  = i -> schwa -> u
 
+    // The formant target above is only the centroid of the rime. A diphthong is
+    // heard as movement, so each rime also names where it starts and where it
+    // glides to; the renderer walks its spectrum from one end to the other.
+    dip("aI",  "a", "i");
+    dip("ei",  "e", "i");
+    dip("AU",  "a", "u");
+    dip("@U",  "7", "u");
+    dip("ia",  "i", "a");
+    dip("ua",  "u", "a");
+    dip("uo",  "u", "o");
+    dip("uaI", "u", "i");
+    dip("uei", "u", "i");
+    dip("iAU", "i", "u");
+    dip("i@U", "i", "u");
+    dip("iE_r","i", "e");
+    dip("yE_r","y", "e");
+
     // -------------------------------------------------- nasalised vowels (_n)
     // The "_n" rimes are realised with the nasal anti-resonance: the velum is
     // open, so a zero near 800-1200 Hz notches the spectrum (Stevens 1998,
@@ -196,6 +213,19 @@ public final class PhonemeTable {
     velarVowel("u@N", 370,  860, 2370, 3200, 4200, 0.55); // ueng = u + eng (.7*u + .3*@N)
     velarVowel("iAN", 450, 1940, 2820, 3400, 4400, 0.45); // iang = i + ang (.7*i + .3*AN)
     velarVowel("iUN", 330, 1850, 2820, 3400, 4400, 0.50); // iong = i + ong (.7*i + .3*UN)
+
+    // Nasal rimes that glide before the nasal coda. These entries are created by the
+    // nasalVowel/velarVowel calls above, so the dip registrations must come AFTER them:
+    // placed with the oral rimes they silently did nothing (the symbol was not in the
+    // table yet) and dip() swallowed the miss - see glideMisses below.
+    dip("ua_n", "u", "a");   // uan = u -> a, then -n
+    dip("u@_n", "u", "7");   // uen = u -> schwa, then -n
+    dip("iE_n", "i", "e");   // ian = i -> E, then -n
+    dip("y{_n", "y", "e");   // uan(umlaut) = y -> E
+    dip("iAN",  "i", "a");   // iang = i -> a, then -ng
+    dip("uAN",  "u", "a");   // uang = u -> a, then -ng
+    dip("iUN",  "i", "u");   // iong = i -> [u], then -ng
+    dip("u@N",  "u", "7");   // ueng = u -> schwa, then -ng
 
     // ------------------------------------------------------ syllabic nasals
     // Nasal murmur: F1 ~ 250-300 plus an anti-resonance near 800-1200 Hz that
@@ -428,6 +458,30 @@ public final class PhonemeTable {
     d.durMin = 0.06; d.durDef = 0.16;
     return d;
   }
+
+  /** Names the two ends of a diphthong rime (see PhonemeDef.glideFrom). */
+  private static void dip(String sym, String from, String to) {
+    PhonemeDef d = TABLE.get(sym);
+    if (d == null) {
+      // A dip registration that lands before its phoneme is created used to be a silent
+      // no-op: the rime looked fine in the table and simply never glided. Count the miss
+      // so a probe (or the log) can tell "no glide needed" from "glide was dropped".
+      glideMisses++;
+      glideMissed += sym + ",";
+      return;
+    }
+    if (from == null || to == null || TABLE.get(from) == null || TABLE.get(to) == null) {
+      glideMisses++;
+      glideMissed += sym + "(end),";
+      return;
+    }
+    d.glideFrom = from;
+    d.glideTo = to;
+  }
+
+  /** diagnostic: dip registrations whose symbol or endpoint was not in the table yet */
+  public static int glideMisses = 0;
+  public static String glideMissed = "";
 
   /** A glide: vowel-like targets but shorter and slightly darker. */
   private static PhonemeDef glide(String sym, double f1, double f2, double f3, double f4) {

@@ -56,7 +56,7 @@ public class HarmonicVoice {
      * "electronic" character. Pitch itself never needed a rebuild: the phase accumulator already
      * runs at the real f0, so the table is just read faster or slower.</p>
      */
-    private static final double F0_TOL = 0.035, DB_TOL = 0.25;
+    private static final double F0_TOL = 0.035, DB_TOL = 0.80;
     /** Divisor of the Schroeder phase dispersion. Fixed (not kMax) so a rebuild does not re-phase
      *  every harmonic - see {@link #buildTable}. */
     private static final double DISPERSION = 64.0;
@@ -65,7 +65,7 @@ public class HarmonicVoice {
     /** 1 = natural singing (default), 0 = perfectly periodic (used by the spectral self test). */
     private double humanize = 1.0;
     /** Length of the old/new table cross-fade in milliseconds. */
-    private static final double XFADE_MS = 3.0;
+    private static final double XFADE_MS = 1.5;
     /** Breath noise: level at b = 1, the noise high-pass corner and its smoothing time. */
     private static final double BREATH_LEVEL = 0.12, BREATH_HZ = 3500.0, BREATH_SMOOTH_SEC = 0.005;
     /** Level of the aspiration that is mixed under the voiced harmonics at airy = 1. */
@@ -102,6 +102,8 @@ public class HarmonicVoice {
     private boolean haveShape = false;
     private int harmonicCount = 0;
     private long rebuilds = 0;
+    /** process-wide counter, so a probe can see how often the table is re-laid (diagnostic only) */
+    public static volatile long totalRebuilds = 0;
 
     private double phase = 0.0;
     private int xfadeLeft = 0;
@@ -243,6 +245,7 @@ public class HarmonicVoice {
         this.f0 = f;
         haveShape = true;
         rebuilds++;
+        totalRebuilds++;
     }
 
     /** One excitation sample, roughly -1..1 and free of DC. Cheap and allocation free. */

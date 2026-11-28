@@ -47,6 +47,13 @@ public class PhonemeDef {
   public boolean aspirated;
   /** alternative spellings that map to this symbol (e.g. "v" -> "y") */
   public String[] alt;
+  /**
+   * Diphthong / triphthong rimes only: the vowel the rime starts on and the
+   * vowel it glides to. The stored formants of such a rime are only the
+   * centroid (see PhonemeTable), so without these two the whole rime would be
+   * sung as one static vowel and "ai" would come out as a plain "a".
+   */
+  public String glideFrom, glideTo;
 
   /**
    * Creates a definition with sane neutral defaults: a schwa-like formant set
