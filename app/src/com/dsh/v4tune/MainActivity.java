@@ -1216,6 +1216,12 @@ public class MainActivity extends Activity implements PianoRollView.Listener {
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
 
+        // 「退出调节」放最前面：进面板第一眼就能看到怎么收工
+        final Button exit = small(L.t("rail.cfg.exit"));
+        LinearLayout exitRow = row();
+        exitRow.addView(exit);
+        box.addView(exitRow);
+
         TextView hint = new TextView(this);
         hint.setText(L.t("rail.cfg.hint"));
         hint.setTextColor(Theme.TEXT_DIM);
@@ -1277,8 +1283,7 @@ public class MainActivity extends Activity implements PianoRollView.Listener {
 
         LinearLayout foot = row();
         Button reset = small(L.t("rail.cfg.reset"));
-        final Button exit = small(L.t("rail.cfg.exit"));
-        foot.addView(reset); foot.addView(exit);
+        foot.addView(reset);
         box.addView(foot);
 
         final android.app.AlertDialog[] dlgRef = new android.app.AlertDialog[1];

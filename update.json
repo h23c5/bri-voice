@@ -1,9 +1,9 @@
 {
-  "versionCode": 115,
-  "versionName": "26H1128V4",
-  "apkUrl": "https://gitee.com/h23c5/bri-voice/releases/download/v26H1128V4/BriVoice-26H1128V4.apk",
-  "sha256": "ede3ed083352c223de96241b37e67c690330199eb8d658432ea91b775cfeef76",
+  "versionCode": 116,
+  "versionName": "26H1128V4.1",
+  "apkUrl": "https://gitee.com/h23c5/bri-voice/releases/download/v26H1128V4.1/BriVoice-26H1128V4.1.apk",
+  "sha256": "9074cf6032daf1a0495e537e421f850bff922b42741468a43a9a3bcd07e1e699",
   "size": 1247828,
-  "notes": "release 26H1128V4: the adjust mode now opens a toolbar settings sheet. Three controls: icon size (8 to 24dp slider), text captions (auto / always / never) and a per-button up-down reorder list for the ten left-rail buttons. All three apply immediately and persist in SharedPreferences (railIconDp, railLabelMode, railOrder); the rail re-measures in place and logs rail v7 plus rail style lines. With captions on the icon takes at most 62 percent of the button; dragging past 20dp in auto mode first gives the captions up, so the icon can reach 90 percent (480dpi: 24dp gives 72px icons and the rail uses the full window, bottom 990 of 1008). Forced show keeps label=true, forced hide gives label=false and returns to the half-screen cap (bottom 498). Reordering moves the slot, and both drawing and hit-test follow it: after moving the open button to the first slot, tapping slot 1 opened the project picker instead of the new-project dialog. i18n PASS 6058/6058 checks, 424 keys.",
-  "publishedAt": "2026-11-28 17:24:10"
+  "notes": "release 26H1128V4.1: the toolbar settings sheet now opens with the exit button first. It used to sit at the bottom next to reset, below the ten-row order list, so leaving adjust mode meant scrolling past everything. Exit now sits above the hint text, the icon size slider, the caption row and the order list; reset stays at the bottom. Nothing else changed from V4: icon size, caption auto/show/hide and the per-button order all still behave the same. Device check: rail settings: open, then layout mode off after tapping exit. i18n PASS 6058/6058 checks, 424 keys.",
+  "publishedAt": "2026-11-28 17:43:03"
 }
