@@ -16,6 +16,7 @@ import android.text.InputType;
 import android.util.TypedValue;
 import android.view.DisplayCutout;
 import android.view.Gravity;
+import android.view.MotionEvent;
 import android.view.View;
 import android.view.WindowInsets;
 import android.view.ViewGroup;
@@ -188,6 +189,13 @@ public class MainActivity extends Activity implements PianoRollView.Listener {
     private View topBarRow;
     private LinearLayout rightColumn;
     private int lastAdaptiveKey = -1;
+    // ---- v3 工作台调节模式：进入后基础操作全部失效，只能拖分隔条改各区域比例
+    private boolean layoutMode;
+    /** 三块可调区域占「可用高度」的比例；-1 = 没手动调过，仍走自适应默认 */
+    private float fracStrip = -1f, fracRoll = -1f, fracParam = -1f;
+    private View railHandle, stripHandle, paramHandle, activeHandle;
+    private float dragRawX, dragRawY;
+    private int dragRailW, dragStripH, dragParamH;
     private TextView bpmText, totalText;
     private Button playBtn;
     private Button newBtn, openBtn, exportBtn, packBtn, toolsBtn;
@@ -265,6 +273,9 @@ public class MainActivity extends Activity implements PianoRollView.Listener {
         followPlayhead = getSharedPreferences("brivoice", MODE_PRIVATE).getBoolean("follow", true);
         charAlpha = getSharedPreferences("brivoice", MODE_PRIVATE).getInt("charAlpha", 190);
         charSize = getSharedPreferences("brivoice", MODE_PRIVATE).getFloat("charSize", 0.42f);
+        fracStrip = getSharedPreferences("brivoice", MODE_PRIVATE).getFloat("layoutFracStrip", -1f);
+        fracParam = getSharedPreferences("brivoice", MODE_PRIVATE).getFloat("layoutFracParam", -1f);
+        fracRoll = getSharedPreferences("brivoice", MODE_PRIVATE).getFloat("layoutFracRoll", -1f);
         Renderer.webSynth = webSynth;
         Renderer.voiceColor = voiceColor;
         renderAccel = getSharedPreferences("brivoice", MODE_PRIVATE).getBoolean("renderaccel", true);
@@ -412,20 +423,36 @@ public class MainActivity extends Activity implements PianoRollView.Listener {
                         break;
                     case com.dsh.v4tune.ui.IconRail.ITEM_UNDO: doUndo(); break;
                     case com.dsh.v4tune.ui.IconRail.ITEM_REDO: doRedo(); break;
+                    case com.dsh.v4tune.ui.IconRail.ITEM_TOOLS: toolsMenu(); break;
                     case com.dsh.v4tune.ui.IconRail.ITEM_AI: aiAskDialog(); break;
+                    case com.dsh.v4tune.ui.IconRail.ITEM_LAYOUT: toggleLayoutMode(); break;
                     default: moreSheet(); break;
                 }
+            }
+        });
+        railView.setLongListener(new com.dsh.v4tune.ui.IconRail.LongListener() {
+            public void onRailItemLong(int item) {
+                if (item == com.dsh.v4tune.ui.IconRail.ITEM_LAYOUT) resetLayoutSplit();
             }
         });
         // portrait phones are narrow: give the notes 8dp more room and keep the captions readable
         root.addView(railView,
                 new LinearLayout.LayoutParams(dp(land ? 64 : 56), ViewGroup.LayoutParams.MATCH_PARENT));
+        // 调节模式下才出现的竖分隔条：拖动改变左栏宽度（其余时间不占位、不拦事件）
+        railHandle = makeSplitter();
+        railHandle.setVisibility(View.GONE);
+        root.addView(railHandle,
+                new LinearLayout.LayoutParams(dp(10), ViewGroup.LayoutParams.MATCH_PARENT));
 
         LinearLayout right = new LinearLayout(this);
         right.setOrientation(LinearLayout.VERTICAL);
         trackBarView = buildTrackBar();
         right.addView(trackBarView, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        stripHandle = makeSplitter();
+        stripHandle.setVisibility(View.GONE);
+        right.addView(stripHandle, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(10)));
         roll = new PianoRollView(this);
         roll.setListener(this);
         roll.setSnapTicks(snapTicks);
@@ -449,6 +476,10 @@ public class MainActivity extends Activity implements PianoRollView.Listener {
         });
         right.addView(rollFrame, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        paramHandle = makeSplitter();
+        paramHandle.setVisibility(View.GONE);
+        right.addView(paramHandle, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(10)));
         if (zoomBox != null) zoomBox.bar.setProgress(zoomIndex());
         roll.setZoomListener(new PianoRollView.ZoomListener() {
             public void onZoomChanged(float pxPerTick) {
@@ -503,9 +534,11 @@ public class MainActivity extends Activity implements PianoRollView.Listener {
         lastAdaptiveKey = -1;
         right.addOnLayoutChangeListener(new View.OnLayoutChangeListener() {
             public void onLayoutChange(View v, int l, int t, int rt, int b, int ol, int ot, int orr, int ob) {
-                applyAdaptiveHeights(right, b - t);
+                if (layoutMode) applySplitLayout();
+                else applyAdaptiveHeights(right, b - t);
             }
         });
+        syncLayoutModeUi();
         guardCutout(root);
         return root;
     }
@@ -576,7 +609,6 @@ public class MainActivity extends Activity implements PianoRollView.Listener {
                 L.t("toolbar.about"),
                 L.t("toolbar.demo"),
                 L.t("more.character"),
-                L.t("menu.tools"),
                 L.t("menu.tools.orientation")
         };
         LinearLayout box = new LinearLayout(this);
@@ -615,7 +647,6 @@ public class MainActivity extends Activity implements PianoRollView.Listener {
                         case 8: about(); break;
                         case 9: beginEdit(); song = Demo.twinkle(); commitEdit(); refreshAll(); scrollToContent(); status("已载入示例乐句"); break;
                         case 10: characterDialog(); break;
-                        case 11: toolsMenu(); break;
                         default: toggleOrientation(); break;
                     }
                 }
@@ -926,6 +957,11 @@ public class MainActivity extends Activity implements PianoRollView.Listener {
      */
     private void applyAdaptiveHeights(LinearLayout col, int h) {
         if (col == null || h <= 0 || trackScroll == null || paramView == null || statusText == null) return;
+        // 调节模式下高度由分隔条决定：任何 model 变化触发的重排都不能把用户的比例冲掉
+        if (layoutMode) {
+            applySplitLayout();
+            return;
+        }
         int rows = Math.max(1, song == null ? 1 : song.tracks.size());
         int barH = topBarRow != null && topBarRow.getHeight() > 0 ? topBarRow.getHeight() : dp(44);
         int statusH = statusText.getHeight() > 0 ? statusText.getHeight() : dp(30);
@@ -933,6 +969,25 @@ public class MainActivity extends Activity implements PianoRollView.Listener {
         int key = h * 131 + rows * 7 + barH * 3 + statusH;
         if (key == lastAdaptiveKey) return;
         if (avail < dp(120)) return;
+
+        // 用户在调节模式里定过的比例优先：卷帘仍是弹性块，只把比例换算成像素并夹住下限
+        if (hasLayoutSplit()) {
+            int fs = Math.round(avail * fracStrip);
+            int fp = Math.round(avail * fracParam);
+            int fr = Math.max(0, avail - fs - fp);
+            fs = Math.max(dp(18), fs);
+            fp = Math.max(dp(40), fp);
+            int over = fs + fp + dp(60) - avail;
+            if (over > 0) fp = Math.max(dp(40), fp - over);
+            lastAdaptiveKey = key;
+            setViewHeight(trackScroll, fs);
+            setViewHeight(paramView, fp);
+            android.util.Log.i("BriVoice", "layout v3 split: win=" + h + " avail=" + avail
+                    + " strip=" + fs + " roll=" + (avail - fs - Math.min(fp, avail - fs))
+                    + " param=" + Math.min(fp, avail - fs)
+                    + " frac=" + fracStrip + "/" + fracRoll + "/" + fracParam);
+            return;
+        }
 
         int rollMin = Math.round(h * 0.50f);                        // 音符区硬下限：屏高一半，先满足它
         int stripOne = dp(16) + dp(38) + dp(2);                     // 标尺 + 一整行 + 间距 = 完整一条
@@ -976,6 +1031,263 @@ public class MainActivity extends Activity implements PianoRollView.Listener {
             v.setLayoutParams(lp);
         }
     }
+
+    // ---------------------------------------------- v3 工作台调节模式（拖分隔条改比例）
+    /** true once the user has a manual split that is usable as fractions */
+    private boolean hasLayoutSplit() {
+        return fracStrip > 0f && fracParam > 0f && fracStrip + fracParam < 1f;
+    }
+
+    /** a thin draggable divider; visible only while the adjust mode is on */
+    private View makeSplitter() {
+        View v = new View(this);
+        v.setBackgroundColor(Theme.withAlpha(Theme.ACCENT, 0x77));
+        v.setOnTouchListener(new View.OnTouchListener() {
+            public boolean onTouch(View view, MotionEvent e) {
+                switch (e.getActionMasked()) {
+                    case MotionEvent.ACTION_DOWN:
+                        activeHandle = view;
+                        dragRawX = e.getRawX();
+                        dragRawY = e.getRawY();
+                        dragRailW = railView != null ? railView.getWidth() : dp(64);
+                        dragStripH = trackScroll != null ? trackScroll.getHeight() : 0;
+                        dragParamH = paramView != null ? paramView.getHeight() : 0;
+                        return true;
+                    case MotionEvent.ACTION_MOVE:
+                        dragLayout(view, e.getRawX() - dragRawX, e.getRawY() - dragRawY);
+                        return true;
+                    case MotionEvent.ACTION_UP:
+                    case MotionEvent.ACTION_CANCEL:
+                        activeHandle = null;
+                        saveLayoutSplit();
+                        return true;
+                }
+                return false;
+            }
+        });
+        return v;
+    }
+
+    private int layoutHandleSpace() {
+        int s = 0;
+        if (stripHandle != null && stripHandle.getVisibility() == View.VISIBLE) {
+            s += stripHandle.getHeight() > 0 ? stripHandle.getHeight() : dp(10);
+        }
+        if (paramHandle != null && paramHandle.getVisibility() == View.VISIBLE) {
+            s += paramHandle.getHeight() > 0 ? paramHandle.getHeight() : dp(10);
+        }
+        return s;
+    }
+
+    /** move one divider; the other two blocks keep their share, the note grid takes the rest */
+    private void dragLayout(View handle, float dx, float dy) {
+        if (rightColumn == null || trackScroll == null || paramView == null || rollFrame == null) return;
+        int h = rightColumn.getHeight();
+        if (h <= 0) return;
+        if (handle == railHandle) {
+            if (railView == null) return;
+            int w = Math.max(dp(40), Math.min(dp(150), Math.round(dragRailW + dx)));
+            ViewGroup.LayoutParams lp = railView.getLayoutParams();
+            if (lp == null) return;
+            lp.width = w;
+            railView.setLayoutParams(lp);
+            return;
+        }
+        int barH = topBarRow != null && topBarRow.getHeight() > 0 ? topBarRow.getHeight() : dp(44);
+        int statusH = statusText != null && statusText.getHeight() > 0 ? statusText.getHeight() : dp(30);
+        int avail = Math.max(dp(120), h - barH - statusH - layoutHandleSpace());
+        int fs = Math.max(dp(18), dragStripH);
+        int fp = Math.max(dp(40), dragParamH);
+        if (handle == stripHandle) {
+            fs = Math.round(dragStripH + dy);
+        } else {
+            fp = Math.round(dragParamH - dy);
+        }
+        fs = Math.max(dp(18), Math.min(fs, Math.max(dp(18), avail - fp - dp(60))));
+        fp = Math.max(dp(40), Math.min(fp, Math.max(dp(40), avail - fs - dp(60))));
+        int fr = avail - fs - fp;
+        if (fr < dp(60)) {
+            fr = dp(60);
+            if (handle == stripHandle) fs = Math.max(dp(18), avail - fp - fr);
+            else fp = Math.max(dp(40), avail - fs - fr);
+        }
+        fracStrip = fs / (float) avail;
+        fracParam = fp / (float) avail;
+        fracRoll = Math.max(0f, 1f - fracStrip - fracParam);
+        applySplitLayout();
+    }
+
+    /** lay the three adjustable blocks out from the stored fractions (adjust mode only) */
+    private void applySplitLayout() {
+        if (rightColumn == null || trackScroll == null || paramView == null || rollFrame == null) return;
+        int h = rightColumn.getHeight();
+        if (h <= 0) return;
+        int barH = topBarRow != null && topBarRow.getHeight() > 0 ? topBarRow.getHeight() : dp(44);
+        int statusH = statusText != null && statusText.getHeight() > 0 ? statusText.getHeight() : dp(30);
+        int avail = Math.max(dp(120), h - barH - statusH - layoutHandleSpace());
+        if (!hasLayoutSplit()) {
+            // entering for the first time: start from whatever the adaptive layout currently shows
+            int s = trackScroll.getHeight() > 0 ? trackScroll.getHeight() : Math.round(avail * 0.22f);
+            int p = paramView.getHeight() > 0 ? paramView.getHeight() : Math.round(avail * 0.17f);
+            int rl = rollFrame.getHeight() > 0 ? rollFrame.getHeight() : Math.max(dp(60), avail - s - p);
+            float sum = Math.max(1f, s + p + rl);
+            fracStrip = s / sum;
+            fracParam = p / sum;
+            fracRoll = rl / sum;
+        }
+        int fs = Math.max(dp(18), Math.round(avail * fracStrip));
+        int fp = Math.max(dp(40), Math.round(avail * fracParam));
+        int fr = Math.max(dp(60), avail - fs - fp);
+        int over = fs + fp + fr - avail;
+        if (over > 0) {
+            int take = Math.min(over, Math.max(0, fp - dp(40)));
+            fp -= take;
+            over -= take;
+        }
+        if (over > 0) {
+            int take = Math.min(over, Math.max(0, fs - dp(18)));
+            fs -= take;
+            over -= take;
+        }
+        fr = Math.max(0, avail - fs - fp);
+        fracStrip = fs / (float) avail;
+        fracParam = fp / (float) avail;
+        fracRoll = fr / (float) avail;
+
+        setViewHeight(trackScroll, fs);
+        setViewHeight(paramView, fp);
+        ViewGroup.LayoutParams lp = rollFrame.getLayoutParams();
+        if (lp instanceof LinearLayout.LayoutParams) {
+            LinearLayout.LayoutParams llp = (LinearLayout.LayoutParams) lp;
+            llp.weight = 0f;
+            llp.height = fr;
+            rollFrame.setLayoutParams(llp);
+        }
+        android.util.Log.i("BriVoice", "layout split: win=" + h + " avail=" + avail
+                + " strip=" + fs + " roll=" + fr + " param=" + fp
+                + " frac=" + fracStrip + "/" + fracRoll + "/" + fracParam);
+    }
+
+    /** keep the note grid elastic in normal mode, fixed while the adjust mode owns the heights */
+    private void setRollWeighted(boolean weighted) {
+        if (rollFrame == null) return;
+        ViewGroup.LayoutParams lp = rollFrame.getLayoutParams();
+        if (!(lp instanceof LinearLayout.LayoutParams)) return;
+        LinearLayout.LayoutParams llp = (LinearLayout.LayoutParams) lp;
+        llp.weight = weighted ? 1f : 0f;
+        if (weighted) llp.height = 0;
+        else if (llp.height <= 0) llp.height = Math.max(dp(60), rollFrame.getHeight());
+        rollFrame.setLayoutParams(llp);
+    }
+
+    private void setLayoutMode(boolean on) {
+        layoutMode = on;
+        if (railHandle != null) railHandle.setVisibility(on ? View.VISIBLE : View.GONE);
+        if (stripHandle != null) stripHandle.setVisibility(on ? View.VISIBLE : View.GONE);
+        if (paramHandle != null) paramHandle.setVisibility(on ? View.VISIBLE : View.GONE);
+        if (railView != null) railView.setLayoutMode(on);
+        setRollWeighted(!on);
+        lastAdaptiveKey = -1;
+        activeHandle = null;
+        if (on) {
+            applySplitLayout();
+            status("工作台调节：拖动分隔条改各区域比例，再按一次「调节」返回（长按恢复默认并退出）");
+        } else {
+            reflowAdaptive();
+            status("已退出工作台调节模式");
+        }
+        android.util.Log.i("BriVoice", "layout mode " + (on ? "on" : "off")
+                + " frac=" + fracStrip + "/" + fracRoll + "/" + fracParam);
+    }
+
+    private void toggleLayoutMode() {
+        setLayoutMode(!layoutMode);
+    }
+
+    /** long press on the 调节 button: forget the manual split, go back to the adaptive one */
+    private void resetLayoutSplit() {
+        fracStrip = fracRoll = fracParam = -1f;
+        getSharedPreferences("brivoice", MODE_PRIVATE).edit()
+                .remove("layoutFracStrip")
+                .remove("layoutFracRoll")
+                .remove("layoutFracParam")
+                .apply();
+        if (layoutMode) setLayoutMode(false);
+        lastAdaptiveKey = -1;
+        reflowAdaptive();
+        status("已恢复默认分区比例");
+        android.util.Log.i("BriVoice", "layout split reset");
+    }
+
+    private void saveLayoutSplit() {
+        if (!hasLayoutSplit()) return;
+        getSharedPreferences("brivoice", MODE_PRIVATE).edit()
+                .putFloat("layoutFracStrip", fracStrip)
+                .putFloat("layoutFracRoll", fracRoll)
+                .putFloat("layoutFracParam", fracParam)
+                .apply();
+        android.util.Log.i("BriVoice", "layout split saved: " + fracStrip + "/" + fracRoll + "/" + fracParam);
+    }
+
+    /** re-apply the adjust-mode chrome after the whole view tree was rebuilt (rotation) */
+    private void syncLayoutModeUi() {
+        if (railHandle != null) railHandle.setVisibility(layoutMode ? View.VISIBLE : View.GONE);
+        if (stripHandle != null) stripHandle.setVisibility(layoutMode ? View.VISIBLE : View.GONE);
+        if (paramHandle != null) paramHandle.setVisibility(layoutMode ? View.VISIBLE : View.GONE);
+        if (railView != null) railView.setLayoutMode(layoutMode);
+        setRollWeighted(!layoutMode);
+    }
+
+    /** the divider under this screen point (with a generous grab margin), or null */
+    private View hitLayoutHandle(float rawX, float rawY) {
+        View[] hs = {railHandle, stripHandle, paramHandle};
+        int[] loc = new int[2];
+        for (View v : hs) {
+            if (v == null || v.getVisibility() != View.VISIBLE) continue;
+            v.getLocationOnScreen(loc);
+            int m = dp(8);
+            if (rawX >= loc[0] - m && rawX <= loc[0] + v.getWidth() + m
+                    && rawY >= loc[1] - m && rawY <= loc[1] + v.getHeight() + m) return v;
+        }
+        return null;
+    }
+
+    /** true when the touch is on the rail's own 调节 button (the only live control in adjust mode) */
+    private boolean railLayoutHit(float rawX, float rawY) {
+        if (railView == null) return false;
+        int[] loc = new int[2];
+        railView.getLocationOnScreen(loc);
+        float lx = rawX - loc[0], ly = rawY - loc[1];
+        if (lx < 0 || ly < 0 || lx > railView.getWidth() || ly > railView.getHeight()) return false;
+        return railView.itemAtY(ly) == com.dsh.v4tune.ui.IconRail.ITEM_LAYOUT;
+    }
+
+    /**
+     * Adjust mode swallows every basic gesture: only the rail's 调节 button and the three dividers
+     * stay live. The active divider is remembered for the whole gesture, otherwise its MOVE events
+     * (which leave the 10dp handle almost immediately) would be eaten and the drag would stall.
+     */
+    @Override
+    public boolean dispatchTouchEvent(MotionEvent ev) {
+        if (!layoutMode) return super.dispatchTouchEvent(ev);
+        int action = ev.getActionMasked();
+        if (action == MotionEvent.ACTION_DOWN) {
+            activeHandle = hitLayoutHandle(ev.getRawX(), ev.getRawY());
+        }
+        if (activeHandle != null) {
+            boolean done = action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL;
+            boolean handled = super.dispatchTouchEvent(ev);
+            if (done) activeHandle = null;
+            return handled;
+        }
+        if (railLayoutHit(ev.getRawX(), ev.getRawY())) {
+            boolean handled = super.dispatchTouchEvent(ev);
+            return handled;
+        }
+        // 基础操作全部无效：点到任何编辑器/按钮都不往下传
+        return true;
+    }
+
 
     private String formatDuration(long tick) {
         double sec = TimeUtil.tickToSec(song, Math.max(0L, tick));

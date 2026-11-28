@@ -22,8 +22,9 @@ public class IconRail extends View {
     public interface Listener { void onRailItem(int item); }
 
     public static final int ITEM_NEW = 0, ITEM_OPEN = 1, ITEM_SAVE = 2, ITEM_PLAY = 3,
-            ITEM_UNDO = 4, ITEM_REDO = 5, ITEM_AI = 6, ITEM_MORE = 7;
-    private static final int COUNT = 8;
+            ITEM_UNDO = 4, ITEM_REDO = 5, ITEM_TOOLS = 6, ITEM_AI = 7, ITEM_LAYOUT = 8,
+            ITEM_MORE = 9;
+    private static final int COUNT = 10;
 
     private final String[] labels = new String[COUNT];
     private final Paint bgP = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -51,7 +52,9 @@ public class IconRail extends View {
         labels[ITEM_PLAY] = L.t("rail.play");
         labels[ITEM_UNDO] = L.t("toolbar.undo");
         labels[ITEM_REDO] = L.t("toolbar.redo");
+        labels[ITEM_TOOLS] = L.t("menu.tools");
         labels[ITEM_AI] = L.t("transport.ai");
+        labels[ITEM_LAYOUT] = L.t("rail.layout");
         labels[ITEM_MORE] = L.t("start.more");
 
         bgP.setColor(Theme.PANEL);
@@ -67,7 +70,26 @@ public class IconRail extends View {
         setFocusable(true);
     }
 
+    /** long press: only the workbench-layout button uses it (reset the saved split) */
+    public interface LongListener { void onRailItemLong(int item); }
+
+    private LongListener longListener;
+    private long downAt;
+    /** the layout button stays lit while the workbench adjust mode is on */
+    private boolean layoutMode;
+
     public void setListener(Listener l) { listener = l; }
+
+    public void setLongListener(LongListener l) { longListener = l; }
+
+    public void setLayoutMode(boolean on) {
+        if (layoutMode == on) return;
+        layoutMode = on;
+        invalidate();
+    }
+
+    /** which item sits under this local y, or -1 (used to keep only the layout button live in adjust mode) */
+    public int itemAtY(float y) { return hitItem(y); }
 
     public void setPlaying(boolean p) {
         if (playing == p) return;
@@ -113,11 +135,13 @@ public class IconRail extends View {
     @Override
     protected void onSizeChanged(int w, int h, int ow, int oh) {
         super.onSizeChanged(w, h, ow, oh);
-        // v3（用户要求）：整条导轨的按钮只能占**上半屏**，下半屏至少留 1/2 空白（这里取 46%，空白 54%）。
+        // v3（用户要求）：整条导轨的按钮只能占**上半屏**，下半屏至少留 1/2 空白。
+        // v4：按钮从 8 个变成 10 个（工具 + 工作台调节），可用高度取 50% 才不把图标压成一条线，
+        // 空白仍是 50%（判据是日志里 bottom 不超过 h*0.5）。
         // 之前是按整条高度均分（step = avail / COUNT），横屏手机上按钮会一路排到底，
         // 看起来像「左边一列塞满」。现在把可用高度硬压到 h * 0.5，按钮和字号跟着缩，
         // 挤到放不下文字时就退化成纯图标（图标本身再放大一点，保证还能点）。
-        float contentMax = h * 0.46f;                      // 上半屏再抬高一点，留出 >1/2 的空白
+        float contentMax = h * 0.50f;                      // 上半屏封顶；10 个按钮也只占到这里
         topPad = Math.min(dp(40f), Math.max(dp(10f), h * 0.06f));
         if (topPad > contentMax * 0.32f) topPad = contentMax * 0.32f;
         float avail = Math.max(0f, contentMax - topPad - dp(2f));
@@ -129,10 +153,10 @@ public class IconRail extends View {
         btn = Math.min(Math.min(dp(46f), w - dp(8f)), step - dp(2f));
         if (btn < dp(8f)) btn = dp(8f);
         showLabel = step >= dp(30f) && btn >= dp(24f);
-        iconSz = Math.min(dp(19f), btn * (showLabel ? 0.62f : 0.74f));
+        iconSz = Math.min(dp(19f), btn * (showLabel ? 0.62f : 0.80f));
         labelP.setTextSize(Math.min(dp(9f), btn * 0.26f));
         labelBaseline = btn * 0.5f - dp(2f);
-        android.util.Log.i("BriVoice", "rail v3: h=" + h + " half=" + (int) contentMax
+        android.util.Log.i("BriVoice", "rail v4: h=" + h + " half=" + (int) contentMax
                 + " top=" + (int) topPad + " step=" + (int) step + " btn=" + (int) btn
                 + " bottom=" + (int) (topPad + step * COUNT) + " label=" + showLabel);
     }
@@ -163,7 +187,7 @@ public class IconRail extends View {
         for (int i = 0; i < COUNT; i++) {
             float cy = topPad + step * i + step * 0.5f;
             r.set(cx - btn * 0.5f, cy - btn * 0.5f, cx + btn * 0.5f, cy + btn * 0.5f);
-            boolean on = i == ITEM_PLAY && playing;
+            boolean on = (i == ITEM_PLAY && playing) || (i == ITEM_LAYOUT && layoutMode);
             if (on) {
                 bgP.setColor(Theme.ACCENT);
                 c.drawRoundRect(r, dp(12f), dp(12f), bgP);
@@ -224,6 +248,21 @@ public class IconRail extends View {
                 path.quadTo(4, 11, 4, 16);
                 c.drawPath(path, iconP);
                 break;
+            case ITEM_TOOLS: {
+                // sliders: two rails, one knob each
+                c.drawLine(3, 8, 21, 8, iconP);
+                c.drawCircle(8, 8, 2.4f, iconP);
+                c.drawLine(3, 16, 21, 16, iconP);
+                c.drawCircle(16, 16, 2.4f, iconP);
+                break;
+            }
+            case ITEM_LAYOUT: {
+                // a window split into panes: the drag handles of the adjust mode
+                c.drawRect(3, 4, 21, 20, iconP);
+                c.drawLine(3, 11, 21, 11, iconP);
+                c.drawLine(12, 11, 12, 20, iconP);
+                break;
+            }
             case ITEM_AI:
                 path.moveTo(12, 3); path.lineTo(14, 9.5f); path.lineTo(20.5f, 12);
                 path.lineTo(14, 14.5f); path.lineTo(12, 21); path.lineTo(10, 14.5f);
@@ -246,6 +285,7 @@ public class IconRail extends View {
         switch (e.getActionMasked()) {
             case MotionEvent.ACTION_DOWN:
                 pressed = hit;
+                downAt = android.os.SystemClock.uptimeMillis();
                 invalidate();
                 return true;
             case MotionEvent.ACTION_MOVE:
@@ -257,7 +297,10 @@ public class IconRail extends View {
                 invalidate();
                 if (p >= 0 && p == hit) {
                     performClick();
-                    if (listener != null) listener.onRailItem(p);
+                    boolean longPress = p == ITEM_LAYOUT
+                            && android.os.SystemClock.uptimeMillis() - downAt >= 520L;
+                    if (longPress && longListener != null) longListener.onRailItemLong(p);
+                    else if (listener != null) listener.onRailItem(p);
                 }
                 return true;
             case MotionEvent.ACTION_CANCEL:
@@ -273,7 +316,8 @@ public class IconRail extends View {
         int i = (int) ((y - topPad) / step);
         if (i < 0 || i >= COUNT) return -1;
         float cy = topPad + step * i + step * 0.5f;
-        if (Math.abs(y - cy) > btn * 0.5f) return -1;
+        // 10 个按钮排下来每个槽只有 ~12dp，按槽而不是按方块判定命中，手指才点得准
+        if (Math.abs(y - cy) > Math.max(btn * 0.5f, step * 0.5f)) return -1;
         return i;
     }
 

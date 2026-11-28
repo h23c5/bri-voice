@@ -1,9 +1,9 @@
 {
-  "versionCode": 111,
-  "versionName": "26H1128V2.1",
-  "apkUrl": "https://gitee.com/h23c5/bri-voice/releases/download/v26H1128V2.1/BriVoice-26H1128V2.1.apk",
-  "sha256": "ce9783192e82fbdae22de8f322ff043caaafe66624718104ff65ab78e2e357b2",
-  "size": 1239636,
-  "notes": "release 26H1128V2.1: the left icon rail now caps its content at 46 pct of the rail height, so the bottom half stays empty (480dpi landscape: content ends at 457 of 1008 px, 54.7 pct blank; 560dpi: 451 of 996 px); captions drop to icon-only and the glyph grows when the column is too short. Secondary screens no longer get clipped: an AlertDialog measures its wrap_content window against an unbounded height, so the ScrollView inside wrapped to full content and the window ran off screen with no way to scroll. ui/FitScrollView caps its measured height to a share of the screen and Dialogs.builder now overrides setView with a FitBuilder, so every dialog and wizard inherits it: the more panel scrolls to 角色立绘 / 工具 / 手动切换横竖屏 (previously only 5 of 7 rows were drawn), settings scrolls to the character section with the button row pinned, and the track menu reaches 删除当前音轨.",
-  "publishedAt": "2026-11-28 15:13:45"
+  "versionCode": 112,
+  "versionName": "26H1128V3",
+  "apkUrl": "https://gitee.com/h23c5/bri-voice/releases/download/v26H1128V3/BriVoice-26H1128V3.apk",
+  "sha256": "02882baff4919bab0d42199e62d061de1f865311ccdcfb69ded523b5bd804e9a",
+  "size": 1219156,
+  "notes": "release 26H1128V3: the left rail now carries 10 buttons - 工具 (the tools menu moved out of 更多) and 调节 (workbench adjust mode). In adjust mode every basic gesture is swallowed and four accent dividers let you drag the rail width and the track-strip / piano-roll / tuning-lane boundaries; pressing 调节 again restores normal editing, the chosen split persists in SharedPreferences across restarts, and a long press resets it. Rail content stays inside the top half: 480dpi landscape bottom=498 of 1008 px (50.6 pct blank), 560dpi bottom=491 of 996 px. Verified on the emulator: two taps on the roll in adjust mode changed 0 pixels, the same two taps in normal mode added a note (7799 px + 3536 px change), drag moved strip 157->253 px, and the saved fractions 0.30929095/0.49633253/0.19437653 survived a cold start.",
+  "publishedAt": "2026-11-28 15:59:39"
 }

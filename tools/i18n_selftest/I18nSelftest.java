@@ -46,7 +46,7 @@ import java.util.regex.Pattern;
 public class I18nSelftest {
 
   /** Catalog size this build is expected to ship. */
-  private static final int EXPECTED_KEYS = 335;
+  private static final int EXPECTED_KEYS = 413;
 
   /** Markers that cannot occur in any translation, used to prove formatting ran. */
   private static final String S_MARK = "@@S@@";
@@ -55,8 +55,9 @@ public class I18nSelftest {
   private static final Pattern KEY_RE = Pattern.compile("[a-z][a-z0-9]*(\\.[a-z0-9]+)+");
   private static final Pattern PH =
       Pattern.compile("%(?:([1-9]\\d*)\\$)?([-#+ 0,(]*)(\\d+)?(?:\\.(\\d+))?([a-zA-Z%])");
-  private static final Pattern SRC_ROW = Pattern.compile(
-      "\\s*\\{\"([^\"]+)\",\\s*\"((?:[^\"\\\\]|\\\\.)*)\",\\s*\"((?:[^\"\\\\]|\\\\.)*)\",\\s*\"((?:[^\"\\\\]|\\\\.)*)\"\\},");
+  // Table rows are parsed by hand (parseRow): the equivalent regex with four
+  // (?:[^"\\]|\\.)* groups recurses once per character and blows the stack on the
+  // long multi-line disclaimer row, which then looked like a catalog failure.
 
   private static int checks = 0;
   private static int failures = 0;
@@ -179,26 +180,30 @@ public class I18nSelftest {
   private static void groups(List<String> keys) {
     begin("(5) per-group key counts");
     Map<String, Integer> want = new LinkedHashMap<String, Integer>();
-want.put("ai", Integer.valueOf(30));
-want.put("set", Integer.valueOf(13));
-    want.put("app", Integer.valueOf(2));
+want.put("app", Integer.valueOf(2));
     want.put("toolbar", Integer.valueOf(10));
     want.put("transport", Integer.valueOf(14));
-    want.put("param", Integer.valueOf(15));
-    want.put("status", Integer.valueOf(89));
-    want.put("dlg", Integer.valueOf(62));
-    want.put("about.line", Integer.valueOf(19));
-    want.put("menu", Integer.valueOf(25));
+    want.put("param", Integer.valueOf(16));
+    want.put("status", Integer.valueOf(91));
+    want.put("dlg", Integer.valueOf(64));
+    want.put("about.line", Integer.valueOf(20));
+    want.put("menu", Integer.valueOf(26));
     want.put("tuto", Integer.valueOf(1));
     want.put("vb", Integer.valueOf(11));
     want.put("update", Integer.valueOf(12));
     want.put("pack.info", Integer.valueOf(5));
-    want.put("singer", Integer.valueOf(3));
+    want.put("singer.tag", Integer.valueOf(3));
     want.put("mixer", Integer.valueOf(6));
     want.put("plug", Integer.valueOf(5));
-    want.put("track", Integer.valueOf(1));
+    want.put("track", Integer.valueOf(3));
+        want.put("rail", Integer.valueOf(3));
+        want.put("more", Integer.valueOf(1));
     want.put("clip", Integer.valueOf(4));
     want.put("toast", Integer.valueOf(8));
+    want.put("set", Integer.valueOf(16));
+    want.put("ai", Integer.valueOf(30));
+    want.put("bank", Integer.valueOf(33));
+    want.put("start", Integer.valueOf(29));
     int sum = 0;
     for (Map.Entry<String, Integer> e : want.entrySet()) {
       int n = 0;
@@ -315,6 +320,37 @@ want.put("set", Integer.valueOf(13));
 
   // ------------------------------------------------------------------ (8)
 
+  /**
+   * {"key", "zh", "en", "ja"}, -> 4 strings with the escapes still in place.
+   * Hand-rolled on purpose: see the comment above the old regex declaration.
+   */
+  private static String[] parseRow(String line) {
+    String s = line.trim();
+    if (s.length() < 4 || s.charAt(0) != '{' || s.charAt(1) != '"') return null;
+    if (s.charAt(s.length() - 1) != ',') return null;
+    s = s.substring(1, s.length() - 2);        // drop { and },, keep the four quoted fields
+    List<String> out = new ArrayList<String>();
+    int i = 0, n = s.length();
+    while (i < n) {
+      while (i < n && (s.charAt(i) == ' ' || s.charAt(i) == '\t' || s.charAt(i) == ',')) i++;
+      if (i >= n) break;
+      if (s.charAt(i) != '"') return null;
+      i++;
+      StringBuilder b = new StringBuilder();
+      boolean closed = false;
+      while (i < n) {
+        char c = s.charAt(i++);
+        if (c == '\\' && i < n) { b.append(c).append(s.charAt(i++)); continue; }
+        if (c == '"') { closed = true; break; }
+        b.append(c);
+      }
+      if (!closed) return null;
+      out.add(b.toString());
+    }
+    if (out.size() != 4) return null;
+    return new String[] {out.get(0), unescape(out.get(1)), unescape(out.get(2)), unescape(out.get(3))};
+  }
+
   private static void sourceScan(String[] args, List<String> keys) {
     begin("(8) source table == runtime table");
     if (args.length == 0) {
@@ -335,11 +371,8 @@ want.put("set", Integer.valueOf(13));
       StringBuilder all = new StringBuilder();
       for (String line : lines) {
         all.append(line).append('\n');
-        Matcher m = SRC_ROW.matcher(line);
-        if (m.matches()) {
-          rows.add(new String[] {m.group(1), unescape(m.group(2)), unescape(m.group(3)),
-              unescape(m.group(4))});
-        }
+        String[] row = parseRow(line);
+        if (row != null) rows.add(row);
       }
       text = all.toString();
     } catch (Exception e) {
