@@ -425,7 +425,11 @@ public class MainActivity extends Activity implements PianoRollView.Listener {
                     case com.dsh.v4tune.ui.IconRail.ITEM_REDO: doRedo(); break;
                     case com.dsh.v4tune.ui.IconRail.ITEM_TOOLS: toolsMenu(); break;
                     case com.dsh.v4tune.ui.IconRail.ITEM_AI: aiAskDialog(); break;
-                    case com.dsh.v4tune.ui.IconRail.ITEM_LAYOUT: toggleLayoutMode(); break;
+                    case com.dsh.v4tune.ui.IconRail.ITEM_LAYOUT:
+                        // 调节模式下点「调节」= 打开工具栏设置；不在调节模式时是进入调节
+                        android.util.Log.i("BriVoice", "rail layout tap, layoutMode=" + layoutMode);
+                        if (layoutMode) railSettingsDialog(); else toggleLayoutMode();
+                        break;
                     default: moreSheet(); break;
                 }
             }
@@ -1191,7 +1195,7 @@ public class MainActivity extends Activity implements PianoRollView.Listener {
         activeHandle = null;
         if (on) {
             applySplitLayout();
-            status("工作台调节：拖动分隔条改各区域比例，再按一次「调节」返回（长按恢复默认并退出）");
+            status("工作台调节：拖分隔条改比例；点「调节」打开工具栏设置；长按恢复默认并退出");
         } else {
             reflowAdaptive();
             status("已退出工作台调节模式");
@@ -1202,6 +1206,148 @@ public class MainActivity extends Activity implements PianoRollView.Listener {
 
     private void toggleLayoutMode() {
         setLayoutMode(!layoutMode);
+    }
+
+    /** 调节模式里点「调节」打开：图标大小 / 文字标签开关 / 按钮上下顺序（即时生效并保存） */
+    private void railSettingsDialog() {
+        android.util.Log.i("BriVoice", "rail settings: open, icon=" + (railView == null ? -1 : railView.iconDp())
+                + " mode=" + (railView == null ? -1 : railView.labelMode()));
+        if (railView == null) return;
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+
+        TextView hint = new TextView(this);
+        hint.setText(L.t("rail.cfg.hint"));
+        hint.setTextColor(Theme.TEXT_DIM);
+        hint.setTextSize(12f);
+        box.addView(hint);
+
+        final TextView iconLabel = label(L.t("rail.cfg.icon") + " " + Math.round(railView.iconDp()) + "dp");
+        box.addView(iconLabel);
+        final SeekBar iconBar = new SeekBar(this);
+        iconBar.setMax(16);                            // 8..24dp
+        iconBar.setProgress(Math.max(0, Math.min(16, Math.round(railView.iconDp()) - 8)));
+        iconBar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            public void onProgressChanged(SeekBar sb, int pr, boolean fromUser) {
+                float dpv = 8 + pr;
+                iconLabel.setText(L.t("rail.cfg.icon") + " " + Math.round(dpv) + "dp");
+                railView.setIconDp(dpv);
+            }
+            public void onStartTrackingTouch(SeekBar sb) { }
+            public void onStopTrackingTouch(SeekBar sb) { }
+        });
+        box.addView(iconBar);
+
+        box.addView(label(L.t("rail.cfg.label")));
+        LinearLayout labelRow = row();
+        final Button bAuto = small(L.t("rail.cfg.auto"));
+        final Button bOn = small(L.t("rail.cfg.show"));
+        final Button bOff = small(L.t("rail.cfg.hide"));
+        final int[] modeRef = {railView.labelMode()};
+        final Runnable paintMode = new Runnable() {
+            public void run() {
+                bAuto.setBackground(Theme.button(MainActivity.this, modeRef[0] == 0));
+                bOn.setBackground(Theme.button(MainActivity.this, modeRef[0] == 1));
+                bOff.setBackground(Theme.button(MainActivity.this, modeRef[0] == 2));
+                bAuto.setTextColor(modeRef[0] == 0 ? Theme.ON_PRIMARY : Theme.TEXT);
+                bOn.setTextColor(modeRef[0] == 1 ? Theme.ON_PRIMARY : Theme.TEXT);
+                bOff.setTextColor(modeRef[0] == 2 ? Theme.ON_PRIMARY : Theme.TEXT);
+            }
+        };
+        View.OnClickListener modeClick = new View.OnClickListener() {
+            public void onClick(View v) {
+                modeRef[0] = (v == bAuto) ? 0 : (v == bOn ? 1 : 2);
+                railView.setLabelMode(modeRef[0]);
+                paintMode.run();
+                status(L.t("rail.cfg.saved"));
+            }
+        };
+        bAuto.setOnClickListener(modeClick);
+        bOn.setOnClickListener(modeClick);
+        bOff.setOnClickListener(modeClick);
+        labelRow.addView(bAuto); labelRow.addView(bOn); labelRow.addView(bOff);
+        box.addView(labelRow);
+        paintMode.run();
+
+        box.addView(label(L.t("rail.cfg.order")));
+        final LinearLayout orderBox = new LinearLayout(this);
+        orderBox.setOrientation(LinearLayout.VERTICAL);
+        fillRailOrderRows(orderBox);
+        box.addView(orderBox);
+
+        LinearLayout foot = row();
+        Button reset = small(L.t("rail.cfg.reset"));
+        final Button exit = small(L.t("rail.cfg.exit"));
+        foot.addView(reset); foot.addView(exit);
+        box.addView(foot);
+
+        final android.app.AlertDialog[] dlgRef = new android.app.AlertDialog[1];
+        final android.app.AlertDialog dlg = com.dsh.v4tune.ui.Dialogs.builder(this)
+                .setTitle(L.t("rail.cfg.title")).setView(box)
+                .setPositiveButton(L.t("dlg.ok"), null).create();
+        dlgRef[0] = dlg;
+        reset.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                railView.setIconDp(19f);
+                railView.setLabelMode(0);
+                railView.setOrder(new int[]{0, 1, 2, 3, 4, 5, 6, 7, 8, 9});
+                iconBar.setProgress(11);
+                iconLabel.setText(L.t("rail.cfg.icon") + " 19dp");
+                modeRef[0] = 0;
+                paintMode.run();
+                fillRailOrderRows(orderBox);
+                status(L.t("rail.cfg.saved"));
+            }
+        });
+        exit.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                dlgRef[0].dismiss();
+                setLayoutMode(false);
+            }
+        });
+        dlg.show();
+    }
+
+    /** 十行「序号 · 名称 ↑ ↓」；换位后整段重画，显示的永远是当前顺序 */
+    private void fillRailOrderRows(final LinearLayout box) {
+        if (railView == null) return;
+        box.removeAllViews();
+        final int[] ord = railView.order();
+        for (int slot = 0; slot < ord.length; slot++) {
+            final int sl = slot;
+            LinearLayout line = new LinearLayout(this);
+            line.setOrientation(LinearLayout.HORIZONTAL);
+            line.setGravity(Gravity.CENTER_VERTICAL);
+            TextView t = new TextView(this);
+            t.setText((slot + 1) + ". " + railView.labelOf(ord[slot]));
+            t.setTextColor(Theme.TEXT);
+            t.setTextSize(13f);
+            line.addView(t, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            line.addView(tinyRailBtn("↑", new View.OnClickListener() {
+                public void onClick(View v) { railView.moveSlot(sl, -1); fillRailOrderRows(box); }
+            }));
+            line.addView(tinyRailBtn("↓", new View.OnClickListener() {
+                public void onClick(View v) { railView.moveSlot(sl, 1); fillRailOrderRows(box); }
+            }));
+            box.addView(line);
+        }
+    }
+
+    /** 设置里用的窄按钮（↑ / ↓），不吃 smallButton 的统一宽度 */
+    private Button tinyRailBtn(String text, View.OnClickListener l) {
+        Button b = new Button(this);
+        b.setText(text);
+        b.setAllCaps(false);
+        b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
+        b.setTextColor(Theme.TEXT);
+        b.setBackground(Theme.button(this, false));
+        b.setPadding(dp(6), dp(2), dp(6), dp(2));
+        b.setMinWidth(0); b.setMinimumWidth(0);
+        b.setMinHeight(0); b.setMinimumHeight(0);
+        b.setStateListAnimator(null);
+        b.setLayoutParams(new LinearLayout.LayoutParams(dp(34), dp(30)));
+        b.setOnClickListener(l);
+        return b;
     }
 
     /** long press on the 调节 button: forget the manual split, go back to the adaptive one */
