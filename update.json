@@ -1,9 +1,9 @@
 {
-  "versionCode": 119,
-  "versionName": "26H1128V7",
-  "apkUrl": "https://gitee.com/h23c5/bri-voice/releases/download/v26H1128V7/BriVoice-26H1128V7.apk",
-  "sha256": "58e366003ef8ef97cdbd4b00e3df70788e0d385c0fe2ff32aabcfa12b33685a4",
+  "versionCode": 120,
+  "versionName": "26H1130V1",
+  "apkUrl": "https://gitee.com/h23c5/bri-voice/releases/download/v26H1130V1/BriVoice-26H1130V1.apk",
+  "sha256": "ee4198f7ea9da6e831567628022b448706c9fcc8632c0c57a7732f8df49af80c",
   "size": 1256020,
-  "notes": "release 26H1128V7: rimes are no longer one static vowel. V6 gives diphthongs (ai / ei / ao / ou) a measured onset -> stored middle -> target-vowel glide, V7 does the same for the nasal rimes (iE_n -> /e/, iUN -> /u/, iAN / uAN / ua_n -> /a/, u@_n -> /7/, y{_n -> /e/). V7 also adds the sample-confidence pass: for voicebanks with measured bands each vowel segment is compared against the stored sample after 45 ms harmonic sampling and level+slope removal, and a segment under 85 percent of the sample-faithful render is re-rendered with a 3 ms crossfade. V5 (attack / release in absolute time, sibilants under the vowel) is included as well. Device check: 234-note project played to 253.76 s, HarmonicSelftest 44 checks 0 failures, i18n PASS 4357/4357 / 424 keys.",
-  "publishedAt": "2026-11-28 22:45:39"
+  "notes": "release 26H1130V1: the take's own spectral drift is damped on the measured-harmonic path. Each phoneme band gets a steady reference (median over the early body, 11 positions), and after the first 10 percent of the note only 30 percent of the recorded drift is kept, so the vowel no longer recedes inside one note. Measured drift in the 600-1200 Hz band per 10 ms: a 6.1 -> 2.6 dB, AU 21.6 -> 5.6 dB, u 7.6 -> 5.7, i 6.1 -> 5.6, AN 6.1 -> 2.6; the second voicebank a 1.7 -> 0.6 dB; formants unchanged, fallbackSegments=0, regenerated=0, minConf=1.000. Note-to-note step a->i 10.1 -> 8.9 dB. Device check: 14-note project played to 16.00 s, i18n PASS 6058/6058 / 424 keys.",
+  "publishedAt": "2026-11-30 21:00:47"
 }

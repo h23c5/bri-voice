@@ -697,8 +697,10 @@ public class Renderer {
                         int len = vm.harmonicFreqs.length;
                         // BRI 0..1 (0.5 neutral) tilts the measured spectrum up to +-6 dB/oct above 1 kHz
                         double tiltDb = (pv[2] - 0.5) * 12.0 + vm.tiltBias * 6.0 + npBright * 18.0;
-                        double[] c1 = (b1 != null) ? b1.curveAt(segPos, curveA) : null;
-                        double[] c2 = (b2 != null) ? b2.curveAt(segPos, curveB) : null;
+                        // v8: the take's own drift is damped (see steadyCurve); the old call
+                        // replayed one recording's wander across the whole note.
+                        double[] c1 = (b1 != null) ? steadyCurve(b1, segPos, curveA) : null;
+                        double[] c2 = (b2 != null) ? steadyCurve(b2, segPos, curveB) : null;
                         boolean gliding = cur.glideTo != null && c1 != null;
                         if (gliding) {
                             glideHits++;
@@ -1344,6 +1346,15 @@ public class Renderer {
     private static final double CURVE_ATK_FRAC = 0.22;
     /** share of the measured curve that belongs to the release */
     private static final double CURVE_REL_FRAC = 0.30;
+    /**
+     * How much of the recorded take's own within-note drift is kept after the onset (0 = the take
+     * is replaced by its median shape, 1 = as recorded). 0.3 keeps a little life; the measured
+     * drift itself reaches 25 dB inside a single note, which is a recording artefact, not the
+     * phoneme - see VoiceModel.HarmonicBand.steadyShape.
+     */
+    static final double STEADY_KEEP = 0.30;
+    /** how many envelopes went through steadyCurve this session (diagnostics only) */
+    public static int STEADY_HITS = 0;
 
     /**
      * Where inside the phoneme's measured curve we are, in [0,1].
@@ -1486,6 +1497,35 @@ public class Renderer {
         }
         double u = (t - atk) / mid;
         return CURVE_ATK_FRAC + (1.0 - CURVE_ATK_FRAC - CURVE_REL_FRAC) * clamp(u, 0, 1);
+    }
+
+    /**
+     * How much of the recorded take's own within-note motion survives. The take's drift is not
+     * the phoneme: it is where that one recording happened to move. Keep it where it carries real
+     * information (the first 10 % holds the consonant->vowel hand-off) and damp it afterwards so a
+     * held note no longer wanders 20 dB in the 500-1200 Hz region.
+     */
+    public static double steadyKeep(double pos) {
+        if (pos <= 0.10) return 1.0;
+        if (pos >= 0.30) return STEADY_KEEP;
+        double u = (pos - 0.10) / 0.20;
+        return 1.0 - (1.0 - STEADY_KEEP) * (u * u * (3 - 2 * u));
+    }
+
+    /** measured envelope at {@code pos}, with the take's own drift damped (see steadyKeep) */
+    static double[] steadyCurve(VoiceModel.HarmonicBand b, double pos, double[] out) {
+        b.curveAt(pos, out);
+        if (out.length == 0) return out;
+        double[] st = b.steadyShape();
+        if (st == null || st.length == 0) return out;
+        double w = steadyKeep(pos);
+        if (w >= 0.999) return out;
+        for (int k = 0; k < out.length; k++) {
+            double s = (k < st.length) ? st[k] : out[k];
+            out[k] = s + (out[k] - s) * w;
+        }
+        STEADY_HITS++;
+        return out;
     }
 
     static double envelope(Seg sg, int i, int fs) {
@@ -1658,6 +1698,10 @@ public class Renderer {
     private static VoiceModel.HarmonicBand neuralBand(VoiceModel vm, String sym, double f0,
                                                       double dyn, double pos) {
         if (vm.neural == null || !vm.neuralEnabled || sym == null || !vm.neural.hasSymbol(sym)) return null;
+        // The take's own drift is damped on the MEASURED path (see steadyCurve). The same
+        // contraction was tried here and measured WORSE: the neural prediction cancels most of the
+        // recorded drift by itself (rendered drift 0.8 dB/note), and squashing its position broke
+        // that cancellation (1.7 dB) and moved a@440 F2 from 1320 to 1760 Hz. Do not reintroduce it.
         if (!neuralLogged) {
             neuralLogged = true;
             android.util.Log.i("V4Tune", "neural voice active: " + vm.id + " first=" + sym);

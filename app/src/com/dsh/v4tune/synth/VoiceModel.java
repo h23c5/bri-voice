@@ -95,6 +95,42 @@ public class VoiceModel {
             return out;
         }
 
+        /** cached steady (median) shape of {@link #seq}; see Renderer.steadyCurve */
+        private double[] steady;
+
+        /**
+         * Median envelope over the middle of the recorded take.
+         * {@link #curveAt} replays the take's OWN within-note drift: one recording moves the
+         * 500-1200 Hz region by up to 25 dB across a single note, and every note inherits it as
+         * if it were the phoneme. The steady shape is what the phoneme actually sounds like; the
+         * drift is session noise and is damped by {@code Renderer.steadyCurve}.
+         */
+        public double[] steadyShape() {
+            if (steady != null) return steady;
+            int n = (db != null) ? db.length : 0;
+            if (n == 0 || seq == null || seq.length < 3) {
+                steady = (db != null) ? db.clone() : new double[0];
+                return steady;
+            }
+            final int steps = 11;
+            double[][] vals = new double[steps][];
+            double[] col = new double[steps];
+            // Anchor on the EARLY body, not the middle of the take: the drift here is a monotone
+            // decay (the 600-1200 Hz region loses ~20 dB across the note), so a median over the
+            // whole note would hand back the dark end and the vowel would sound duller than the
+            // onset the listener just heard. Positions just after the onset are where the vowel
+            // is most itself; the steady shape is taken from there.
+            for (int i = 0; i < steps; i++) vals[i] = curveAt(0.12 + 0.04 * i, new double[n]);
+            double[] acc = new double[n];
+            for (int k = 0; k < n; k++) {
+                for (int i = 0; i < steps; i++) col[i] = vals[i][k];
+                java.util.Arrays.sort(col);
+                acc[k] = col[steps / 2];
+            }
+            steady = acc;
+            return steady;
+        }
+
         /** relative frame level (dB) at a position 0..1 across the note */
         public double levelAt(double pos) {
             if (lvl == null || lvl.length == 0) return 0.0;
