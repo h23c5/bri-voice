@@ -82,7 +82,16 @@ public class PackStore {
             } catch (Throwable t) {
                 continue;                     // broken file: skip
             }
-            if (r != null && r.ok() && r.model != null && !r.model.id.isEmpty()) out.add(r);
+            if (r != null && r.ok() && r.model != null && !r.model.id.isEmpty()) {
+                // Saved .v4stick packs used to carry the id of the bank they were trained from,
+                // so every copy after the first collided in the library and only one survived.
+                // For a stick pack the FILE name is the identity: adopt it when it differs.
+                if (r.model.stickBank && VoicePack.extFor(r.model).equals(VoicePack.EXT_STICK)) {
+                    String baseName = name.substring(0, name.length() - VoicePack.EXT_STICK.length());
+                    if (!baseName.isEmpty()) r.model.id = baseName;
+                }
+                out.add(r);
+            }
         }
         Collections.sort(out, new Comparator<VoicePack.Result>() {
             public int compare(VoicePack.Result a, VoicePack.Result b) {
@@ -139,12 +148,22 @@ public class PackStore {
             String id = sanitizeId(model.id);
             if (id.isEmpty()) return err(hint + "pack id has no usable characters");
             File target = new File(dir, id + VoicePack.extFor(model));
-            // a rebuild may switch the same singer between voice and neural format
-            File other = new File(dir, id + (model.neuralBank ? VoicePack.EXT : VoicePack.EXT_NEURAL));
-            if ((target.exists() || other.exists()) && !overwrite) {
+            // a rebuild may switch the same singer between voice, neural and stick formats, so the
+            // OTHER two extensions have to be removed or the old file keeps winning on load
+            File[] others = new File[2];
+            int oi = 0;
+            for (String ext : new String[]{VoicePack.EXT, VoicePack.EXT_NEURAL, VoicePack.EXT_STICK}) {
+                if (ext.equals(VoicePack.extFor(model)) || oi >= others.length) continue;
+                others[oi++] = new File(dir, id + ext);
+            }
+            boolean stale = false;
+            for (int i = 0; i < others.length; i++) if (others[i] != null && others[i].exists()) stale = true;
+            if ((target.exists() || stale) && !overwrite) {
                 return err(hint + "a pack with id \"" + id + "\" is already installed");
             }
-            if (other.exists()) other.delete();
+            for (int i = 0; i < others.length; i++) {
+                if (others[i] != null && others[i].exists()) others[i].delete();
+            }
             if (target.exists() && !target.delete() && target.exists()) {
                 return err(hint + "cannot replace " + target.getName());
             }
@@ -173,7 +192,7 @@ public class PackStore {
         String id = sanitizeId(packId);
         if (id.isEmpty()) return false;
         boolean any = false;
-        for (String ext : new String[]{VoicePack.EXT, VoicePack.EXT_NEURAL}) {
+        for (String ext : new String[]{VoicePack.EXT, VoicePack.EXT_NEURAL, VoicePack.EXT_STICK}) {
             File f = new File(dir, id + ext);
             if (f.isFile() && f.delete()) any = true;
         }
@@ -187,6 +206,8 @@ public class PackStore {
     public File fileFor(String packId) {
         String id = sanitizeId(packId);
         if (id.isEmpty()) id = "unnamed";
+        File stick = new File(dir, id + VoicePack.EXT_STICK);
+        if (stick.isFile()) return stick;
         File neural = new File(dir, id + VoicePack.EXT_NEURAL);
         return neural.isFile() ? neural : new File(dir, id + VoicePack.EXT);
     }

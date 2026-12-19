@@ -43,17 +43,21 @@ public class VoicePack {
     public static final String EXT = ".v4voice";
     /** neural voicebank container: same measured data, but its engine is always BriNeting */
     public static final String EXT_NEURAL = ".v4neural";
+    /** BriStick container: the measured data plus the trained vocal-fold parameters */
+    public static final String EXT_STICK = ".v4stick";
 
-    /** true for either supported voicebank file name */
+    /** true for any supported voicebank file name */
     public static boolean isPackName(String name) {
         if (name == null) return false;
         String n = name.toLowerCase(Locale.ROOT);
-        return n.endsWith(EXT) || n.endsWith(EXT_NEURAL);
+        return n.endsWith(EXT) || n.endsWith(EXT_NEURAL) || n.endsWith(EXT_STICK);
     }
 
     /** file extension a parsed model must be stored under */
     public static String extFor(VoiceModel m) {
-        return (m != null && m.neuralBank) ? EXT_NEURAL : EXT;
+        if (m == null) return EXT;
+        if (m.stickBank) return EXT_STICK;
+        return m.neuralBank ? EXT_NEURAL : EXT;
     }
 
     /** Maximum size of voice.json (bytes) - voicebanks may carry large measured payloads. */
@@ -445,7 +449,10 @@ public class VoicePack {
         vm.compID = cleanText(str(m, "compID", ""), MAX_COMPID);
         String engine = str(m, "engine", "voice").trim();
         vm.neuralBank = "neural".equalsIgnoreCase(engine);
+        vm.stickBank = "stick".equalsIgnoreCase(engine);
+        if (vm.stickBank) vm.neuralBank = false;
         readNeuralParams(m.get("neuralParams"), vm);
+        readStick(m.get("stick"), vm);
 
         Map<String, Object> v = asObj(m.get("voice"));
         vm.formantScale = num(v, "formantScale", vm.formantScale, 0.5, 2.0);
@@ -474,6 +481,31 @@ public class VoicePack {
         Result r = new Result();
         r.model = vm;
         return r;
+    }
+
+    /** BriStick vocal-fold parameters stored in a .v4stick pack. */
+    private static void readStick(Object raw, VoiceModel vm) {
+        Map<String, Object> map = asObj(raw);
+        if (map == null) return;
+        VoiceModel.StickParams s = new VoiceModel.StickParams();
+        s.pressure = num(map, "pressure", s.pressure, 0.02, 0.30);
+        s.tension = num(map, "tension", s.tension, 0.80, 1.25);
+        s.massRatio = num(map, "massRatio", s.massRatio, 0.04, 0.45);
+        s.stiffRatio = num(map, "stiffRatio", s.stiffRatio, 0.8, 4.0);
+        s.coupling = num(map, "coupling", s.coupling, 0.20, 1.60);
+        s.damp1 = num(map, "damp1", s.damp1, 0.02, 0.35);
+        s.damp2 = num(map, "damp2", s.damp2, 0.02, 0.35);
+        s.asymmetry = num(map, "asymmetry", s.asymmetry, 0.0, 0.6);
+        s.leak = num(map, "leak", s.leak, 0.0, 0.40);
+        s.balance = num(map, "balance", s.balance, StickVoice.BAL_LO, StickVoice.BAL_HI);
+        Object rounds = map.get("rounds");
+        if (rounds instanceof Number) {
+            int r = (int) Math.round(((Number) rounds).doubleValue());
+            s.rounds = (r < 0) ? 0 : (r > 100000 ? 100000 : r);
+        }
+        s.errorDb = num(map, "errorDb", s.errorDb, -1.0, 1000.0);
+        s.clampAll();
+        vm.stick = s;
     }
 
     private static void readNeuralParams(Object raw, VoiceModel vm) {
@@ -884,9 +916,29 @@ public class VoicePack {
     }
         kv(sb, 1, "lang", Integer.toString(langInt(m.lang)), true);
         kv(sb, 1, "compID", quote(cleanText(m.compID, MAX_COMPID)), true);
-        kv(sb, 1, "engine", quote(m.neuralBank ? "neural" : "voice"), true);
+        kv(sb, 1, "engine", quote(m.stickBank ? "stick" : (m.neuralBank ? "neural" : "voice")), true);
         VoiceModel.NeuralParams np = m.neuralParams == null ? new VoiceModel.NeuralParams() : m.neuralParams;
         np.clampAll();
+        // BriStick packs carry the trained fold parameters; other packs omit the block entirely so
+        // their bytes stay unchanged.
+        if (m.stickBank || m.stick != null) {
+            VoiceModel.StickParams s = (m.stick != null) ? m.stick : new VoiceModel.StickParams();
+            s.clampAll();
+            sb.append("  \"stick\": {\n");
+            kv(sb, 2, "pressure", numStr(s.pressure), true);
+            kv(sb, 2, "tension", numStr(s.tension), true);
+            kv(sb, 2, "massRatio", numStr(s.massRatio), true);
+            kv(sb, 2, "stiffRatio", numStr(s.stiffRatio), true);
+            kv(sb, 2, "coupling", numStr(s.coupling), true);
+            kv(sb, 2, "damp1", numStr(s.damp1), true);
+            kv(sb, 2, "damp2", numStr(s.damp2), true);
+            kv(sb, 2, "asymmetry", numStr(s.asymmetry), true);
+            kv(sb, 2, "leak", numStr(s.leak), true);
+            kv(sb, 2, "balance", numStr(s.balance), true);
+            kv(sb, 2, "rounds", Integer.toString(s.rounds), true);
+            kv(sb, 2, "errorDb", numStr(s.errorDb), false);
+            sb.append("  },\n");
+        }
         sb.append("  \"neuralParams\": {\n");
         kv(sb, 2, "breath", numStr(np.breath), true);
         kv(sb, 2, "tension", numStr(np.tension), true);

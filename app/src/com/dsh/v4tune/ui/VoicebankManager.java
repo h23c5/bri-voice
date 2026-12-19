@@ -41,6 +41,8 @@ public final class VoicebankManager {
         void delete(com.dsh.v4tune.synth.VoiceModel v);
         void importFile();
         void importFolder();
+        /** open the bank-making flow: record takes, import WAV samples, or train the fold model */
+        void makeBank();
         void help();
         void exportBundle();
         void importBundle();
@@ -71,6 +73,16 @@ public final class VoicebankManager {
         sub.setTextSize(12.5f);
         sub.setPadding(0, dp(a, 3f), 0, dp(a, 8f));
         root.addView(sub);
+        final AlertDialog[] self = new AlertDialog[1];
+        // The two entry points the singer manager exists for: add an existing bank, or make one.
+        // Kept above the scrolling bank list so they are visible even with many banks installed.
+        root.addView(actionRow(a,
+                action(a, L.t("bank.import.file"), true, new View.OnClickListener() {
+                    public void onClick(View x) { close(self); host.importFile(); }
+                }),
+                action(a, L.t("bank.make"), true, new View.OnClickListener() {
+                    public void onClick(View x) { close(self); host.makeBank(); }
+                })));
 
         View line = new View(a);
         line.setBackgroundColor(0x222FBDF0);
@@ -87,7 +99,6 @@ public final class VoicebankManager {
             empty.setPadding(dp(a, 4f), dp(a, 10f), dp(a, 4f), dp(a, 12f));
             list.addView(empty);
         }
-        final AlertDialog[] self = new AlertDialog[1];
         for (com.dsh.v4tune.synth.VoiceModel v : banks) {
             list.addView(bankRow(a, host, v, self));
         }
@@ -100,12 +111,10 @@ public final class VoicebankManager {
 
         root.addView(sectionLabel(a, L.t("bank.actions")));
         root.addView(actionRow(a,
-                action(a, L.t("bank.import.file"), true, new View.OnClickListener() {
-                    public void onClick(View x) { close(self); host.importFile(); }
-                }),
                 action(a, L.t("bank.import.folder"), false, new View.OnClickListener() {
                     public void onClick(View x) { close(self); host.importFolder(); }
-                })));
+                }),
+                new View(a)));
         root.addView(actionRow(a,
                 action(a, L.t("bank.export.bri"), false, new View.OnClickListener() {
                     public void onClick(View x) { close(self); host.exportBundle(); }
@@ -174,15 +183,18 @@ public final class VoicebankManager {
         name.setEllipsize(TextUtils.TruncateAt.END);
         head.addView(name, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
+        // a .v4stick bank is neither "neural" nor "traditional": it sings with the trained
+        // two-mass fold model, and that is what its pill has to say
+        final boolean stick = v.stickBank;
         TextView tag = new TextView(a);
-        tag.setText(host.neural(v) ? L.t("bank.tag.neural") : L.t("bank.tag.trad"));
-        tag.setTextColor(0xFFFFFFFF);
+        tag.setText(stick ? "声带" : (host.neural(v) ? L.t("bank.tag.neural") : L.t("bank.tag.trad")));
+        tag.setTextColor(stick ? 0xFF06202B : 0xFFFFFFFF);
         tag.setTextSize(9.5f);
         tag.setTypeface(Typeface.DEFAULT_BOLD);
         tag.setIncludeFontPadding(false);
         GradientDrawable pill = new GradientDrawable();
         pill.setCornerRadius(dp(a, 4f));
-        pill.setColor(host.neural(v) ? 0xFF2F9BFF : 0xFF5A6478);
+        pill.setColor(stick ? 0xFF35C8FF : (host.neural(v) ? 0xFF2F9BFF : 0xFF5A6478));
         tag.setBackground(pill);
         tag.setPadding(dp(a, 5f), dp(a, 1f), dp(a, 5f), dp(a, 2f));
         head.addView(tag);

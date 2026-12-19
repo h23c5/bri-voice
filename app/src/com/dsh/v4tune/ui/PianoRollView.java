@@ -95,6 +95,8 @@ public class PianoRollView extends View {
     // --------------------------------------------------------------- bar cache
     private long[] barTicks = new long[64]; private int[] barBeats = new int[64]; private int barCount;
     private boolean barsDirty = true;
+    /** 演奏模式（v26H1202）：只允许平移/缩放，改谱手势全部关闭，避免观赏时误删音符 */
+    private boolean performanceMode;
 
     // ------------------------------------------------------------------ paints
     private Paint gridP, beatP, barP, rowBlackP, rowCP, keyWhiteP, keyBlackP, keyLineP, keyTextP;
@@ -344,6 +346,116 @@ public class PianoRollView extends View {
         invalidate();
     }
 
+    // ------------------------------------------------------- 演奏模式（v26H1202）
+
+    /**
+     * 演奏模式：画面只用来观赏，所以只留平移与双指缩放。
+     * 编辑手势（新增/删除/拖动/改力度/拖播放头）全部关掉——否则在没有工具栏和状态栏的
+     * 全屏画面里点一下就可能删掉一个音符，而且看不出来。
+     */
+    public void setPerformanceMode(boolean on) {
+        performanceMode = on;
+        selected = null;
+        hitNote = null;
+        hitPart = null;
+        selClip = null;
+        cancelPress();
+        invalidate();
+    }
+
+    public boolean isPerformanceMode() { return performanceMode; }
+
+    /**
+     * 把 [minKey, maxKey] 这段音域整段框进可视区：放得下就居中，放不下（声调跨度比一屏还大）
+     * 就自动缩小纵向缩放把它塞进来 —— 这就是「超出屏幕的音符自动聚焦」的落点。
+     */
+    public void fitPitchRange(int minKey, int maxKey) {
+        if (getHeight() <= rulerH + dp(24f)) return;
+        if (maxKey < minKey) return;
+        if (minKey < 0) minKey = 0;
+        if (maxKey > 127) maxKey = 127;
+        float avail = getHeight() - rulerH - clipH - dp(8f);
+        if (avail < dp(30f)) avail = getHeight() - rulerH;
+        float span = Math.max(1f, maxKey - minKey);
+        float need = (span + 6f) * pxPerSemitone;          // 上下各留 3 个半音
+        if (need > avail) {
+            pxPerSemitone = clampKeyPx(avail / (span + 6f));
+            need = (span + 6f) * pxPerSemitone;
+        }
+        topKey = maxKey + 3f + Math.max(0f, avail - need) * 0.5f / pxPerSemitone;
+        vInited = true;
+        clampScroll();
+        invalidate();
+        android.util.Log.i("BriVoice", "perf focus: keys=" + minKey + ".." + maxKey
+                + " pps=" + Math.round(pxPerSemitone) + " top=" + Math.round(topKey));
+    }
+
+    /** 当前轨全部音符的音域框进可视区（进入演奏模式时调用） */
+    public void fitAllNotes() {
+        Part p = activePart();
+        if (p == null || p.notes.isEmpty()) return;
+        int lo = 127, hi = 0;
+        for (Note n : p.notes) {
+            if (n.key < lo) lo = n.key;
+            if (n.key > hi) hi = n.key;
+        }
+        fitPitchRange(lo, hi);
+    }
+
+    /**
+     * 播放中调用：正在响的音符若掉到可视音域之外（用户手动平移过，或音域跨度太大），
+     * 就重新把它框回来。不做逐帧居中，避免画面一直抖。
+     */
+    public void performanceFollow(long tick) {
+        if (!performanceMode || getHeight() <= rulerH + dp(24f)) return;
+        Part p = activePart();
+        if (p == null) return;
+        int lo = 127, hi = 0;
+        boolean any = false;
+        for (Note n : p.notes) {
+            if (n.pos <= tick && tick < n.pos + Math.max(1L, n.dur)) {
+                if (n.key < lo) lo = n.key;
+                if (n.key > hi) hi = n.key;
+                any = true;
+            }
+        }
+        if (!any) return;
+        float bottom = keyAtY(getHeight() - clipH - dp(2f));
+        if (hi > topKey - 0.5f || lo < bottom + 0.5f) {
+            fitPitchRange(lo, hi);
+            android.util.Log.i("BriVoice", "perf follow: tick=" + tick + " keys=" + lo + ".." + hi);
+        }
+    }
+
+    /** 演奏模式手势：平移 + 双指缩放，没有任何改谱动作 */
+    private boolean perfTouch(MotionEvent e, int action) {
+        final float x = e.getX(), y = e.getY();
+        switch (action) {
+            case MotionEvent.ACTION_DOWN:
+                downX = lastX = x; downY = lastY = y;
+                downScroll = scrollTick; downTop = topKey;
+                multi = false;
+                return true;
+            case MotionEvent.ACTION_POINTER_DOWN:
+                multi = true;
+                return true;
+            case MotionEvent.ACTION_MOVE:
+                if (multi && e.getPointerCount() >= 2) { doPinch(e); return true; }
+                scrollTick = downScroll - (x - downX) / pxPerTick;
+                topKey = downTop + (y - downY) / pxPerSemitone;
+                clampScroll();
+                invalidate();
+                return true;
+            case MotionEvent.ACTION_POINTER_UP:
+            case MotionEvent.ACTION_UP:
+            case MotionEvent.ACTION_CANCEL:
+                multi = false;
+                return true;
+            default:
+                return true;
+        }
+    }
+
     public void addNoteAtPlayhead(int key) { Part p = activePart(); if (p == null) return;
         long tick = (playheadTick >= 0L) ? snap(playheadTick) : snap((long) scrollTick);
         if (tick < 0L) tick = 0L; Note n = insertNote(p, tick, key); if (n == null) return; justCreated = n;
@@ -557,6 +669,7 @@ public class PianoRollView extends View {
     @Override
     public boolean onTouchEvent(MotionEvent e) { final int action = e.getActionMasked();
         final int pc = e.getPointerCount(); final float x = e.getX(), y = e.getY();
+        if (performanceMode) return perfTouch(e, action);
         switch (action) {
             case MotionEvent.ACTION_DOWN: {
                 cancelPress(); downX = lastX = x; downY = lastY = y; downScroll = scrollTick;

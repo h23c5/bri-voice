@@ -7,6 +7,7 @@ import android.net.Uri;
 import com.dsh.v4tune.audio.AudioEngine;
 import com.dsh.v4tune.format.VsqxReader;
 import com.dsh.v4tune.format.VsqxWriter;
+import com.dsh.v4tune.format.VprIO;
 import com.dsh.v4tune.format.XStudioReader;
 import com.dsh.v4tune.model.Song;
 
@@ -81,7 +82,10 @@ public class ProjectIO {
             if (XStudioReader.looksLike(data)) {
                 return XStudioReader.read(data);
             }
-            throw new Exception("不支持的文件格式（支持 .vsqx / .vsq / .mid / .ust / .ustx / .svip3）");
+            if (VprIO.isVprZip(data)) {
+                return VprIO.read(data);
+            }
+            throw new Exception("不支持的文件格式（支持 .vsqx / .vsq / .vpr(V5–6) / .vprx(V7) / .mid / .ust / .ustx / .svip3）");
         } finally {
             try { in.close(); } catch (Exception ignored) {}
         }
@@ -117,6 +121,8 @@ public class ProjectIO {
     private static void writeByExt(String name, Song s, OutputStream out) throws Exception {
         if (name.endsWith(".ustx")) com.dsh.v4tune.format.UstxWriter.write(s, out);
         else if (name.endsWith(".ust")) com.dsh.v4tune.format.UstWriter.write(s, out);
+        else if (name.endsWith(".vprx")) VprIO.write(s, out, true);
+        else if (name.endsWith(".vpr")) VprIO.write(s, out, false);
         else VsqxWriter.write(s, out);
     }
 

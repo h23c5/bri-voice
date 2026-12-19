@@ -151,6 +151,57 @@ public class VoiceModel {
     public boolean neuralFromUniversal;
     /** true for a .v4neural pack: this singer is always driven by the BriNeting engine */
     public boolean neuralBank;
+    /** true for a .v4stick pack: this singer is driven by the BriStick vocal-fold model */
+    public boolean stickBank;
+    /** trained BriStick fold parameters, null until the pack was trained (or was born from one) */
+    public StickParams stick;
+
+    /**
+     * BriStick vocal-fold parameters (see {@code StickVoice}). Every value is dimensionless and is
+     * learned by {@code StickTrainer} so that the model's timbre matches the pack's own samples.
+     */
+    public static class StickParams {
+        public double pressure = 0.10;   // subglottal pressure
+        public double tension = 1.0;     // natural-frequency trim
+        public double massRatio = 0.16;  // upper/lower mass ratio
+        public double stiffRatio = 2.2;  // upper-mode stiffness ratio
+        public double coupling = 0.80;   // mass coupling stiffness
+        public double damp1 = 0.06;      // damping of the lower mode
+        public double damp2 = 0.10;      // damping of the upper mode
+        public double asymmetry = 0.12;  // glottal left/right asymmetry
+        public double leak = 0.05;       // static flow bias (breath)
+        public double balance = 0.0;     // dB of gain above 250 Hz (spectral balance)
+
+        /** how many training rounds produced these values, and the alignment error at the end */
+        public int rounds;
+        public double errorDb = -1.0;
+
+        public void clampAll() {
+            pressure = clamp(pressure, 0.10, 0.02, 0.30);
+            tension = clamp(tension, 1.0, 0.80, 1.25);
+            massRatio = clamp(massRatio, 0.16, 0.04, 0.45);
+            stiffRatio = clamp(stiffRatio, 2.2, 0.8, 4.0);
+            coupling = clamp(coupling, 0.80, 0.20, 1.60);
+            damp1 = clamp(damp1, 0.06, 0.02, 0.35);
+            damp2 = clamp(damp2, 0.10, 0.02, 0.35);
+            asymmetry = clamp(asymmetry, 0.12, 0.0, 0.6);
+            leak = clamp(leak, 0.05, 0.0, 0.40);
+            balance = clamp(balance, 0.0, StickVoice.BAL_LO, StickVoice.BAL_HI);
+            if (rounds < 0) rounds = 0;
+        }
+
+        private static double clamp(double v, double dflt, double lo, double hi) {
+            if (Double.isNaN(v)) return dflt;
+            if (v < lo) return lo;
+            if (v > hi) return hi;
+            return v;
+        }
+    }
+
+    /** true when this singer should be driven by the BriStick fold model right now */
+    public boolean stickActive() {
+        return stickBank;
+    }
     /** true when the neural weights travelled inside the .v4voice zip (custom voicebanks) */
     public boolean neuralEmbedded;
 

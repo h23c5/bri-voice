@@ -2,8 +2,8 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:tools="http://schemas.android.com/tools"
     package="com.bri.voice"
-    android:versionCode="120"
-    android:versionName="26H1130V1">
+    android:versionCode="125"
+    android:versionName="26H1219V1">
 
     <uses-sdk android:minSdkVersion="21" android:targetSdkVersion="34" />
     <uses-permission android:name="android.permission.INTERNET" />
@@ -20,6 +20,11 @@
         tools:ignore="ScopedStorage" />
     <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE"
         android:maxSdkVersion="28" />
+    <!-- 演奏模式的录屏：MediaProjection 必须在 mediaProjection 类型的前台服务里使用 -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
+    <!-- Android 13+ 前台服务的通知要这个权限才看得见（没有也不影响录制本身） -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 
     <application
         android:theme="@style/AppTheme"
@@ -37,6 +42,19 @@
             android:authorities="com.bri.voice.apk"
             android:exported="false"
             android:grantUriPermissions="true" />
+
+        <!-- 快速分享：把 BriVoice_root/share/ 里的一个文件交给别的 App（Android 7 起不能再用 file://） -->
+        <provider
+            android:name="com.dsh.v4tune.io.ShareFiles"
+            android:authorities="com.bri.voice.share"
+            android:exported="false"
+            android:grantUriPermissions="true" />
+
+        <!-- 演奏模式的录屏服务：前台、mediaProjection 类型，不对外暴露 -->
+        <service
+            android:name="com.dsh.v4tune.screen.RecorderService"
+            android:exported="false"
+            android:foregroundServiceType="mediaProjection" />
 
         <activity
             android:name="com.dsh.v4tune.MainActivity"
@@ -61,6 +79,9 @@
                 <data android:scheme="file" android:pathPattern=".*\\.mid" />
                 <data android:scheme="file" android:pathPattern=".*\\.midi" />
                 <data android:scheme="file" android:pathPattern=".*\\.v4voice" />
+                <data android:scheme="file" android:pathPattern=".*\\.v4stick" />
+                <data android:scheme="file" android:pathPattern=".*\\.v4neural" />
+                <data android:scheme="file" android:pathPattern=".*\\.bri" />
                 <data android:scheme="content" android:mimeType="*/*" />
             </intent-filter>
 

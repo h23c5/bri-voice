@@ -96,6 +96,23 @@ public class NeuralSpectrum {
     /** fixed log-spaced analysis grid shared by every model (Hz) */
     private static final double[] GRID_HZ = buildGrid();
 
+    /** Reuse inference tensors once per render thread instead of allocating at every control tick. */
+    private static final ThreadLocal<InferenceScratch> INFERENCE = new ThreadLocal<InferenceScratch>() {
+        protected InferenceScratch initialValue() { return new InferenceScratch(); }
+    };
+
+    private static final class InferenceScratch {
+        float[] input = new float[0], h1 = new float[0], h2 = new float[0], output = new float[0];
+        double[] grid = new double[0];
+        void ensure(int in, int one, int two, int bins) {
+            if (input.length < in) input = new float[in];
+            if (h1.length < one) h1 = new float[one];
+            if (h2.length < two) h2 = new float[two];
+            if (output.length < bins) output = new float[bins];
+            if (grid.length < bins) grid = new double[bins];
+        }
+    }
+
     public final String[] symbols;
     public final int gridLen;
     /** width of the first hidden layer */
@@ -167,13 +184,14 @@ public class NeuralSpectrum {
     public boolean predict(String sym, double f0, double dyn, double pos, double[] out) {
         Integer ix = index.get(sym);
         if (ix == null || out == null || out.length < gridLen) return false;
-        float[] x = legacy ? legacyInput(ix.intValue(), f0, dyn, pos) : features(sym, f0, dyn, pos);
-        float[] h1 = new float[hidden];
-        float[] h2 = new float[hidden2];
-        float[] o = new float[gridLen];
-        forward(x, h1, h2, o);
+        InferenceScratch s = INFERENCE.get();
+        s.ensure(inputDim, hidden, hidden2, gridLen);
+        Arrays.fill(s.input, 0, inputDim, 0f);
+        if (legacy) legacyInput(ix.intValue(), f0, dyn, pos, s.input);
+        else features(sym, f0, dyn, pos, s.input);
+        forward(s.input, s.h1, s.h2, s.output);
         for (int k = 0; k < gridLen; k++) {
-            double db = meanDb[k] + SCALE * Math.tanh(o[k]);
+            double db = meanDb[k] + SCALE * Math.tanh(s.output[k]);
             if (db < -90.0) db = -90.0;
             else if (db > 6.0) db = 6.0;
             out[k] = db;
@@ -195,25 +213,29 @@ public class NeuralSpectrum {
             if (gridLen != targetFreqs.length) return false;
             return predict(sym, f0, dyn, pos, out);
         }
-        double[] mid = new double[gridLen];
-        if (!predict(sym, f0, dyn, pos, mid)) return false;
-        sampleToGrid(GRID_HZ, mid, targetFreqs, out);
+        InferenceScratch s = INFERENCE.get();
+        s.ensure(inputDim, hidden, hidden2, gridLen);
+        if (!predict(sym, f0, dyn, pos, s.grid)) return false;
+        sampleToGrid(GRID_HZ, s.grid, targetFreqs, out);
         return true;
     }
 
-    private float[] legacyInput(int symIndex, double f0, double dyn, double pos) {
-        float[] x = new float[inputDim];
+    private void legacyInput(int symIndex, double f0, double dyn, double pos, float[] x) {
         if (symIndex >= 0 && symIndex < symbols.length) x[symIndex] = 1f;
         double lf = (f0 > 20.0) ? Math.log(f0 / 220.0) / Math.log(2.0) / 2.0 : 0.0;
         if (lf < -3) lf = -3; else if (lf > 3) lf = 3;
         x[symbols.length] = (float) lf;
         x[symbols.length + 1] = (float) ((clamp01(dyn) - 0.5) * 2.0);
         x[symbols.length + 2] = (float) ((clamp01(pos) - 0.5) * 2.0);
-        return x;
     }
 
     private static float[] features(String sym, double f0, double dyn, double pos) {
         float[] x = new float[FEATURE_DIM];
+        features(sym, f0, dyn, pos, x);
+        return x;
+    }
+
+    private static void features(String sym, double f0, double dyn, double pos, float[] x) {
         PhonemeDef d = PhonemeTable.getOrDefault(sym == null ? "a" : sym);
         int type = d == null ? PhonemeDef.T_VOWEL : d.type;
         if (type < 0 || type > 8) type = 0;
@@ -249,7 +271,6 @@ public class NeuralSpectrum {
         double nn = d == null ? 0.0 : clamp01(d.noise);
         x[31] = (float) (vv * (1.0 - nn));                          // voiced frication margin
         x[32] = (float) (nn * clamp((d == null ? 0 : d.noiseFc) / 8000.0, 0, 2)); // consonant place
-        return x;
     }
 
     private void forward(float[] x, float[] h1, float[] h2, float[] o) {

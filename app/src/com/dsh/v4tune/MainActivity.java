@@ -72,7 +72,7 @@ public class MainActivity extends Activity implements PianoRollView.Listener {
     private static final int REQ_OPEN = 1001, REQ_SAVE = 1002, REQ_PACK = 1003, REQ_PACK_DIR = 1004,
             REQ_WAV = 1005, REQ_CHAR = 1007, REQ_TUNE = 1008, REQ_MODEL = 1009, REQ_REC_TAKE = 1012,
             REQ_CUSTOM_SAMPLES = 1010, REQ_CUSTOM_ART = 1011,
-            REQ_BRI_SAVE = 1013, REQ_BRI_OPEN = 1014;
+            REQ_BRI_SAVE = 1013, REQ_BRI_OPEN = 1014, REQ_REC = 1015;
     private com.dsh.v4tune.io.PackStore packStore;
 
     private Song song;
@@ -199,6 +199,19 @@ public class MainActivity extends Activity implements PianoRollView.Listener {
     private TextView bpmText, totalText;
     private Button playBtn;
     private Button newBtn, openBtn, exportBtn, packBtn, toolsBtn;
+    // ---- 演奏模式（v26H1202）：隐藏除播放键外的所有区域，只留音符区 + 立绘，音符区近全屏
+    private boolean performing;
+    private FrameLayout perfOverlay;
+    private Button perfPlayBtn, perfExitBtn, perfRecBtn;
+    private TextView perfInfo;
+    private boolean recPolling;
+    private final Runnable recPoll = new Runnable() {
+        public void run() {
+            if (!performing) { recPolling = false; return; }
+            refreshPerfUi();
+            ui.postDelayed(this, 700L);
+        }
+    };
     private final AudioEngine engine = new AudioEngine();
     private AudioEngine.Rendered rendered;
     private final Handler ui = new Handler(Looper.getMainLooper());
@@ -226,8 +239,12 @@ public class MainActivity extends Activity implements PianoRollView.Listener {
             long tick = pendingPlayheadTick;
             if (tick < 0L) return;
             if (roll != null) roll.setPlayheadTick(tick, followPlayhead);
+            if (performing && roll != null) roll.performanceFollow(tick);
             if (paramView != null) paramView.setPlayheadTick(tick);
-            if (trackStripView != null) trackStripView.setPlayhead(tick);
+            if (trackStripView != null) {
+                trackStripView.setPlayhead(tick);
+                if (performing) trackStripView.centerOn(tick);   // 演奏模式：正在唱的音符钉在屏幕中央
+            }
             String text = formatTick(tick);
             if (posText != null && !text.contentEquals(posText.getText())) posText.setText(text);
         }
@@ -242,6 +259,13 @@ public class MainActivity extends Activity implements PianoRollView.Listener {
     private android.graphics.Bitmap charBitmap;
     private int charAlpha = 190;
     private float charSize = 0.42f;
+    /** live vocal-fold picture in the lower right corner (optional) */
+    private com.dsh.v4tune.ui.FoldMonitorView foldMonitor;
+    private boolean foldMonitorOn = false;
+    /** wall clock until which a BriStick audition is still audible; drives the monitor */
+    private volatile long foldAuditionUntilMs = 0L;
+    /** memoised note lookup: the playhead moves every frame */
+    private com.dsh.v4tune.model.Note foldNote;
     private android.os.Handler autoSaveHandler;
     private Runnable autoSaveTick;
 
@@ -273,6 +297,7 @@ public class MainActivity extends Activity implements PianoRollView.Listener {
         followPlayhead = getSharedPreferences("brivoice", MODE_PRIVATE).getBoolean("follow", true);
         charAlpha = getSharedPreferences("brivoice", MODE_PRIVATE).getInt("charAlpha", 190);
         charSize = getSharedPreferences("brivoice", MODE_PRIVATE).getFloat("charSize", 0.42f);
+        foldMonitorOn = getSharedPreferences("brivoice", MODE_PRIVATE).getBoolean("foldmonitor", false);
         fracStrip = getSharedPreferences("brivoice", MODE_PRIVATE).getFloat("layoutFracStrip", -1f);
         fracParam = getSharedPreferences("brivoice", MODE_PRIVATE).getFloat("layoutFracParam", -1f);
         fracRoll = getSharedPreferences("brivoice", MODE_PRIVATE).getFloat("layoutFracRoll", -1f);
@@ -404,6 +429,9 @@ public class MainActivity extends Activity implements PianoRollView.Listener {
 
     private View buildUi() {
         boolean land = isLandscape();
+        // 外层 FrameLayout 只做一件事：把演奏模式的浮层（播放/退出/录屏）盖在编辑区上面，
+        // 这样进入演奏模式不用重建整棵视图，卷帘的缩放/滚动位置也不会丢。
+        FrameLayout outer = new FrameLayout(this);
         LinearLayout root = new LinearLayout(this);
         // v12.4 layout: one narrow icon rail on the left, then a vertical stack of
         // track bar -> piano roll -> parameter lane -> status. Everything else lives in "more".
@@ -544,7 +572,93 @@ public class MainActivity extends Activity implements PianoRollView.Listener {
         });
         syncLayoutModeUi();
         guardCutout(root);
-        return root;
+        outer.addView(root, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        perfOverlay = buildPerformanceOverlay();
+        perfOverlay.setVisibility(performing ? View.VISIBLE : View.GONE);
+        outer.addView(perfOverlay, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        // optional corner monitor: the picture of the simulated folds, above the status line
+        foldMonitor = new com.dsh.v4tune.ui.FoldMonitorView(this);
+        foldMonitor.setSource(foldSource);
+        FrameLayout.LayoutParams folp = new FrameLayout.LayoutParams(dp(122), dp(74));
+        folp.gravity = Gravity.BOTTOM | Gravity.END;
+        folp.setMargins(0, 0, dp(8), dp(32));
+        outer.addView(foldMonitor, folp);
+        foldMonitor.setVisibility(foldMonitorOn ? View.VISIBLE : View.GONE);
+        if (performing) applyPerformanceLayout(true);
+        return outer;
+    }
+
+    /**
+     * 演奏模式的浮层：右上角「退出 / 录屏」，底部中间「播放」，左上角一行状态。
+     * 其它区域全部隐藏，所以这颗播放键是画面上唯一能开声音的按钮。
+     */
+    private FrameLayout buildPerformanceOverlay() {
+        FrameLayout fl = new FrameLayout(this);
+        fl.setBackgroundColor(0x00000000);
+
+        LinearLayout bar = new LinearLayout(this);
+        bar.setOrientation(LinearLayout.HORIZONTAL);
+        bar.setGravity(Gravity.CENTER_VERTICAL);
+        perfRecBtn = perfChip(L.t("perf.rec"));
+        perfRecBtn.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) { toggleScreenRecord(); }
+        });
+        perfExitBtn = perfChip(L.t("perf.exit"));
+        perfExitBtn.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) { exitPerformance(); }
+        });
+        bar.addView(perfRecBtn);
+        LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        rlp.setMargins(dp(8), 0, 0, 0);
+        bar.addView(perfExitBtn, rlp);
+        FrameLayout.LayoutParams blp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        blp.gravity = Gravity.BOTTOM | Gravity.END;   // 底部一条控制条，顶部整条留给时间刻
+        blp.setMargins(0, 0, dp(12), dp(18));
+        fl.addView(bar, blp);
+
+        perfInfo = new TextView(this);
+        perfInfo.setTextColor(Theme.TEXT_DIM);
+        perfInfo.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f);
+        perfInfo.setPadding(dp(9), dp(4), dp(9), dp(4));
+        perfInfo.setBackground(Theme.card(this, Theme.PANEL));
+        FrameLayout.LayoutParams ilp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        ilp.gravity = Gravity.TOP | Gravity.START;   // 压在时间刻的左端（那一段没有刻度数字）
+        ilp.setMargins(dp(6), dp(2), 0, 0);
+        fl.addView(perfInfo, ilp);
+
+        perfPlayBtn = new Button(this);
+        perfPlayBtn.setAllCaps(false);
+        perfPlayBtn.setText(L.t("transport.play"));
+        perfPlayBtn.setTextColor(0xFF0B0E14);
+        perfPlayBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f);
+        perfPlayBtn.setTypeface(perfPlayBtn.getTypeface(), android.graphics.Typeface.BOLD);
+        perfPlayBtn.setBackground(Theme.card(this, Theme.ACCENT));
+        perfPlayBtn.setPadding(dp(26), dp(10), dp(26), dp(10));
+        perfPlayBtn.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) { if (engine.isPlaying()) stopPlay(); else playSong(); }
+        });
+        FrameLayout.LayoutParams plp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        plp.gravity = Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL;
+        plp.setMargins(0, 0, 0, dp(20));
+        fl.addView(perfPlayBtn, plp);
+        return fl;
+    }
+
+    private Button perfChip(String text) {
+        Button b = new Button(this);
+        b.setAllCaps(false);
+        b.setText(text);
+        b.setTextColor(Theme.TEXT);
+        b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+        b.setBackground(Theme.card(this, Theme.PANEL));
+        b.setPadding(dp(14), dp(7), dp(14), dp(7));
+        return b;
     }
 
     /**
@@ -596,6 +710,7 @@ public class MainActivity extends Activity implements PianoRollView.Listener {
     /** play/stop state lives in the rail icon, not in a text button */
     private void setPlayUi(boolean playing) {
         if (railView != null) railView.setPlaying(playing);
+        if (perfPlayBtn != null) perfPlayBtn.setText(playing ? L.t("transport.stop") : L.t("transport.play"));
         if (playBtn != null) playBtn.setText(playing ? L.t("transport.stop") : L.t("transport.play"));
     }
 
@@ -613,7 +728,9 @@ public class MainActivity extends Activity implements PianoRollView.Listener {
                 L.t("toolbar.about"),
                 L.t("toolbar.demo"),
                 L.t("more.character"),
-                L.t("menu.tools.orientation")
+                L.t("menu.tools.orientation"),
+                L.t("menu.perf"),
+                L.t("menu.share")
         };
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
@@ -651,7 +768,9 @@ public class MainActivity extends Activity implements PianoRollView.Listener {
                         case 8: about(); break;
                         case 9: beginEdit(); song = Demo.twinkle(); commitEdit(); refreshAll(); scrollToContent(); status("已载入示例乐句"); break;
                         case 10: characterDialog(); break;
-                        default: toggleOrientation(); break;
+                        case 11: toggleOrientation(); break;
+                        case 12: enterPerformance(); break;
+                        default: quickShareSheet(); break;
                     }
                 }
             });
@@ -676,6 +795,170 @@ public class MainActivity extends Activity implements PianoRollView.Listener {
                     ViewGroup.LayoutParams.WRAP_CONTENT);
         }
         dlg.show();
+    }
+
+    // ---------------------------------------------------- 演奏模式（v26H1202）
+
+    /**
+     * 演奏模式的可见性：只剩上方音轨区（含时间刻）和每轨立绘，其余全部收掉，
+     * 音轨区按整屏高度分行铺满。卷帘、调音台、状态栏、工具栏、左栏全部隐藏。
+     */
+    private void applyPerformanceLayout(boolean on) {
+        if (railView != null) railView.setVisibility(on ? View.GONE : View.VISIBLE);
+        if (railHandle != null) railHandle.setVisibility(on || !layoutMode ? View.GONE : View.VISIBLE);
+        if (trackBarView != null) {
+            trackBarView.setVisibility(View.VISIBLE);
+            ViewGroup.LayoutParams lp = trackBarView.getLayoutParams();
+            if (lp != null) {
+                lp.height = on ? ViewGroup.LayoutParams.MATCH_PARENT : ViewGroup.LayoutParams.WRAP_CONTENT;
+                trackBarView.setLayoutParams(lp);
+            }
+        }
+        if (topBarRow != null) topBarRow.setVisibility(on ? View.GONE : View.VISIBLE);
+        if (trackScroll != null) {
+            ViewGroup.LayoutParams lp = trackScroll.getLayoutParams();
+            if (lp != null) {
+                lp.height = on ? ViewGroup.LayoutParams.MATCH_PARENT : dp(110);
+                trackScroll.setLayoutParams(lp);
+            }
+            trackScroll.setFillViewport(on);
+        }
+        if (trackStripView != null) {
+            trackStripView.setPerformance(on);
+            ViewGroup.LayoutParams lp = trackStripView.getLayoutParams();
+            if (lp != null) { lp.height = ViewGroup.LayoutParams.WRAP_CONTENT; trackStripView.setLayoutParams(lp); }
+        }
+        if (stripHandle != null) stripHandle.setVisibility(on || !layoutMode ? View.GONE : View.VISIBLE);
+        if (rollFrame != null) rollFrame.setVisibility(on ? View.GONE : View.VISIBLE);
+        if (paramHandle != null) paramHandle.setVisibility(on || !layoutMode ? View.GONE : View.VISIBLE);
+        if (paramView != null) paramView.setVisibility(on ? View.GONE : View.VISIBLE);
+        if (statusText != null) statusText.setVisibility(on ? View.GONE : View.VISIBLE);
+        setRollWeighted(true);
+        lastAdaptiveKey = -1;
+        if (perfOverlay != null) perfOverlay.setVisibility(on ? View.VISIBLE : View.GONE);
+        if (on) {
+            fitStripToScreen();
+        } else if (rightColumn != null && rightColumn.getHeight() > 0) {
+            applyAdaptiveHeights(rightColumn, rightColumn.getHeight());
+        }
+    }
+
+    /** 演奏模式下音轨区要按整屏高度分行：等这一轮 layout 拿到视口高度，再把它交给视图 */
+    private void fitStripToScreen() {
+        if (trackScroll == null || trackStripView == null) return;
+        trackScroll.post(new Runnable() {
+            public void run() {
+                if (!performing || trackScroll == null || trackStripView == null) return;
+                int hh = trackScroll.getHeight();
+                if (hh <= 0) return;
+                ViewGroup.LayoutParams lp = trackStripView.getLayoutParams();
+                // 高度没变就别再 setLayoutParams：进入时会被调用两次（立即 + 90ms 兜底），
+                // 第二次重排会让整块画面闪一下，看着像抖动。
+                boolean resized = false;
+                if (lp != null && lp.height != hh) {
+                    lp.height = hh;
+                    trackStripView.setLayoutParams(lp);
+                    resized = true;
+                }
+                if (resized) trackStripView.requestLayout();
+                trackStripView.invalidate();
+                android.util.Log.i("BriVoice", "perf strip h=" + hh + " lanes=" + song.tracks.size()
+                        + " resized=" + resized);
+            }
+        });
+    }
+
+    private void enterPerformance() {
+        if (performing) return;
+        if (layoutMode) setLayoutMode(false);
+        if (engine.isPlaying()) stopPlay();
+        performing = true;
+        if (roll != null) roll.setPerformanceMode(true);
+        applyPerformanceLayout(true);
+        if (charBitmap != null && charView != null) charView.setVisibility(View.VISIBLE);
+        updateCharacterOverlay();
+        refreshPerfUi();
+        // 立绘与卷帘的尺寸要等这一轮 layout 完成才准
+        ui.postDelayed(new Runnable() {
+            public void run() {
+                if (!performing) return;
+                updateCharacterOverlay();
+                fitStripToScreen();
+            }
+        }, 90L);
+        startRecStatePolling();
+        status(L.t("menu.perf"));
+        android.util.Log.i("BriVoice", "performance mode on");
+    }
+
+    private void exitPerformance() {
+        if (!performing) return;
+        performing = false;
+        if (roll != null) roll.setPerformanceMode(false);
+        applyPerformanceLayout(false);
+        if (charBitmap == null && charView != null) charView.setVisibility(View.GONE);
+        updateCharacterOverlay();
+        stopRecStatePolling();
+        status("已退出演奏模式");
+        android.util.Log.i("BriVoice", "performance mode off");
+    }
+
+    private void refreshPerfUi() {
+        if (perfPlayBtn != null) {
+            perfPlayBtn.setText(engine.isPlaying() ? L.t("transport.stop") : L.t("transport.play"));
+        }
+        boolean rec = com.dsh.v4tune.screen.RecorderService.isRecording();
+        if (perfRecBtn != null) perfRecBtn.setText(rec ? L.t("perf.stop") : L.t("perf.rec"));
+        if (perfInfo != null) {
+            perfInfo.setText(rec ? L.t("menu.perf") + " · " + L.t("perf.stop") : L.t("menu.perf"));
+        }
+    }
+
+    private void startRecStatePolling() {
+        if (recPolling) return;
+        recPolling = true;
+        ui.postDelayed(recPoll, 700L);
+    }
+
+    private void stopRecStatePolling() {
+        recPolling = false;
+        ui.removeCallbacks(recPoll);
+    }
+
+    /** 录屏键：已经在录就停，否则申请系统录屏授权 */
+    private void toggleScreenRecord() {
+        try {
+            if (com.dsh.v4tune.screen.RecorderService.isRecording()) {
+                com.dsh.v4tune.screen.RecorderService.stop(this);
+                status(L.t("perf.saved", com.dsh.v4tune.screen.RecorderService.lastPath()));
+                refreshPerfUi();
+                return;
+            }
+            android.media.projection.MediaProjectionManager mpm =
+                    (android.media.projection.MediaProjectionManager) getSystemService(MEDIA_PROJECTION_SERVICE);
+            if (mpm == null) { status(L.t("perf.fail", "no MediaProjection service")); return; }
+            startActivityForResult(mpm.createScreenCaptureIntent(), REQ_REC);
+        } catch (Throwable t) {
+            String m = t.getMessage() == null ? t.toString() : t.getMessage();
+            status(L.t("perf.fail", m));
+        }
+    }
+
+    /** 授权回来后交给前台服务去建 MediaProjection 与录制器 */
+    private void startScreenRecord(int resultCode, Intent data) {
+        try {
+            Intent i = new Intent(this, com.dsh.v4tune.screen.RecorderService.class);
+            i.setAction(com.dsh.v4tune.screen.RecorderService.ACTION_START);
+            i.putExtra(com.dsh.v4tune.screen.RecorderService.EXTRA_RESULT_CODE, resultCode);
+            i.putExtra(com.dsh.v4tune.screen.RecorderService.EXTRA_DATA, data);
+            if (Build.VERSION.SDK_INT >= 26) startForegroundService(i);
+            else startService(i);
+            ui.postDelayed(new Runnable() { public void run() { refreshPerfUi(); } }, 600L);
+            ui.postDelayed(new Runnable() { public void run() { refreshPerfUi(); } }, 1600L);
+        } catch (Throwable t) {
+            String m = t.getMessage() == null ? t.toString() : t.getMessage();
+            status(L.t("perf.fail", m));
+        }
     }
 
     private View buildTrackBar() {
@@ -966,6 +1249,7 @@ public class MainActivity extends Activity implements PianoRollView.Listener {
             applySplitLayout();
             return;
         }
+        if (performing) return;                 // 演奏模式：音符区独占整列，别再按条带分高度
         int rows = Math.max(1, song == null ? 1 : song.tracks.size());
         int barH = topBarRow != null && topBarRow.getHeight() > 0 ? topBarRow.getHeight() : dp(44);
         int statusH = statusText.getHeight() > 0 ? statusText.getHeight() : dp(30);
@@ -1591,7 +1875,9 @@ public class MainActivity extends Activity implements PianoRollView.Listener {
             if (v.neural == null) attachNeural(v);      // decide the engine badge accurately
             boolean on = cur != null && cur.id != null && cur.id.equals(v.id);
             String engine;
-            if (v.neuralBank) {
+            if (v.stickBank) {
+                engine = "声带声库";
+            } else if (v.neuralBank) {
                 engine = v.neuralEnabled ? "神经声库" : "神经声库（需训练基座）";
             } else {
                 engine = v.neuralEnabled ? "神经合成" : "传统合成";
@@ -2792,10 +3078,10 @@ public class MainActivity extends Activity implements PianoRollView.Listener {
                         ProjectIO.save(MainActivity.this, uri, snapshot);
                     } else if (lossySource) {
                         written = importedCopyFile(uri, name);
-                        ProjectIO.saveNative(written, snapshot);
+                        saveNativeRecovering(written, snapshot);
                     } else {
                         written = localProjectFile(name);
-                        ProjectIO.saveNative(written, snapshot);
+                        saveNativeRecovering(written, snapshot);
                     }
                 } catch (Throwable t) {
                     err = String.valueOf(t.getMessage());
@@ -2924,6 +3210,12 @@ public class MainActivity extends Activity implements PianoRollView.Listener {
         // legacy packs are named after the voicebank they were converted from; fusion results
         // carry their own combined name, so do not rewrite them into a single singer's name.
         String n = isFusionBank(v) ? v.nameFor(L.lang()) : bvName(v.nameFor(L.lang()));
+        // a .v4stick pack is its own kind of bank: it sings with the trained fold model, so it
+        // must not be confused with the .v4voice bank it was trained from
+        if (v.stickBank) {
+            n = n.replace("（我的声库）", "").replace("(installed)", "").trim();
+            return n + " · 声带声库";
+        }
         if (SingerLibrary.isBuiltin(v)) {
             return n + " " + L.t("singer.tag.builtin");
         }
@@ -3081,7 +3373,12 @@ public class MainActivity extends Activity implements PianoRollView.Listener {
                 bands += e2.getValue().length;
             }
             String info;
-            if (isFusionBank(v) && v.neural != null) {
+            if (v.stickBank) {
+                info = (v.stick != null && v.stick.rounds > 0)
+                        ? ("声带参数 · 已训练 " + v.stick.rounds + " 轮 · "
+                           + String.format(java.util.Locale.US, "%.2f dB", v.stick.errorDb))
+                        : "声带参数 · 未训练（沿用默认值）";
+            } else if (isFusionBank(v) && v.neural != null) {
                 info = "融合声库 · " + v.neural.bankCount + " 声库 · 参数 " + v.neural.paramCount();
             } else if (v.neuralEmbedded) {
                 info = "自制声库 · " + v.sampleWavs.size() + " 个采样 · "
@@ -3092,7 +3389,9 @@ public class MainActivity extends Activity implements PianoRollView.Listener {
                         : L.t("dlg.singer.legacy");
             }
             String engine;
-            if (v.neuralBank) {
+            if (v.stickBank) {
+                engine = "BriStick 声带声库";
+            } else if (v.neuralBank) {
                 engine = v.neuralEnabled ? "BriNeting 神经声库" : "BriNeting 神经声库（需训练基座）";
             } else {
                 engine = v.neuralEnabled ? "BriNeting 神经合成" : "传统合成";
@@ -3104,7 +3403,8 @@ public class MainActivity extends Activity implements PianoRollView.Listener {
                     singerLabel(v), info + " · " + engine, cur, new Runnable() {
                         public void run() { selectVoice(v); }
                     });
-            if (v.neuralBank || (v.neural != null && v.neuralEnabled)) row.tag("AI");
+            if (v.stickBank) row.tag("声带");
+            else if (v.neuralBank || (v.neural != null && v.neuralEnabled)) row.tag("AI");
             rows.add(row);
         }
         if (rows.isEmpty()) {
@@ -3357,19 +3657,21 @@ public class MainActivity extends Activity implements PianoRollView.Listener {
         }
         java.util.ArrayList<VoiceModel> ms = new java.util.ArrayList<VoiceModel>();
         StringBuilder bad = new StringBuilder();
-        java.util.HashSet<String> seenId = new java.util.HashSet<String>();
+        java.util.LinkedHashMap<String, VoiceModel> byId =
+                new java.util.LinkedHashMap<String, VoiceModel>();
         for (VoicePack.Result r : rs) {
-            if (!r.ok()) {
+            if (!r.ok() || r.model == null) {
                 bad.append(r.error).append("\n");
                 continue;
             }
-            // the same pack can sit in both the installed folder and BriVoice_root/voicebanks;
-            // count it once (first hit wins)
-            String key = (r.model.id == null || r.model.id.isEmpty())
-                    ? String.valueOf(r.model.name) : r.model.id;
-            if (seenId.add(key)) ms.add(r.model);
+            mergePack(byId, r.model);
         }
+        ms.addAll(byId.values());
         SingerLibrary.setUserPacks(ms);
+        StringBuilder dbg = new StringBuilder();
+        for (VoiceModel m : ms) dbg.append(m.id).append(m.stickBank ? "(stick)" : "").append(' ');
+        android.util.Log.i("V4Tune", "packs loaded: " + dbg + " (store=" + packStore.directory()
+                + " extra=" + Storage.voicebanks(this) + ")");
         packsLoading = false;
         if (currentVoice == null) chooseInitialVoice();
         refreshAll();
@@ -3387,6 +3689,19 @@ public class MainActivity extends Activity implements PianoRollView.Listener {
             status("BriVoice · 已安装 " + ms.size() + " 个声库："
                     + (currentVoice != null ? singerName(currentVoice) : ""));
         }
+    }
+
+    /**
+     * One entry per pack id. The same pack may sit in the installed folder and in
+     * BriVoice_root/voicebanks; a .v4stick saved by an older build could also still share the id
+     * of the .v4voice it was trained from. The stick pack wins in both cases - it is the one the
+     * user trained, and it used to vanish from the list as the "duplicate".
+     */
+    private static void mergePack(java.util.LinkedHashMap<String, VoiceModel> map, VoiceModel m) {
+        if (m == null) return;
+        String key = (m.id == null || m.id.isEmpty()) ? String.valueOf(m.name) : m.id;
+        VoiceModel have = map.get(key);
+        if (have == null || (!have.stickBank && m.stickBank)) map.put(key, m);
     }
 
     private static String listPacks(File d) {
@@ -3416,16 +3731,16 @@ public class MainActivity extends Activity implements PianoRollView.Listener {
         }
         java.util.ArrayList<VoiceModel> ms = new java.util.ArrayList<VoiceModel>();
         StringBuilder bad = new StringBuilder();
-        java.util.LinkedHashSet<String> seen = new java.util.LinkedHashSet<String>();
+        java.util.LinkedHashMap<String, VoiceModel> byId =
+                new java.util.LinkedHashMap<String, VoiceModel>();
         for (VoicePack.Result r : rs) {
             if (!r.ok() || r.model == null) {
                 if (r.error != null) bad.append(r.error).append("\n");
                 continue;
             }
-            String key = (r.model.id == null || r.model.id.isEmpty())
-                    ? String.valueOf(r.model.name) : r.model.id;
-            if (seen.add(key)) ms.add(r.model);       // the same pack can sit in both folders
+            mergePack(byId, r.model);             // the same pack can sit in both folders
         }
+        ms.addAll(byId.values());
         SingerLibrary.setUserPacks(ms);
         if (bad.length() > 0 && announce) toast("部分声库无法载入：\n" + bad);
         if (announce) status("已载入 " + ms.size() + " 个自装声库，共 " + SingerLibrary.all().size() + " 位歌姬");
@@ -4327,6 +4642,7 @@ public class MainActivity extends Activity implements PianoRollView.Listener {
             public void delete(VoiceModel v) { deleteBank(v); }
             public void importFile() { importPack(); }
             public void importFolder() { importPackFolder(); }
+            public void makeBank() { customBankDialog(); }
             public void help() { packHelp(); }
             public void exportBundle() { showBundleExport(); }
             public void importBundle() { showBundleImport(); }
@@ -4335,6 +4651,509 @@ public class MainActivity extends Activity implements PianoRollView.Listener {
         };
         com.dsh.v4tune.ui.VoicebankManager.show(this, host);
     }
+
+    // ------------------------------------------------------------ BriStick
+
+    /**
+     * BriStick: align the two-mass vocal-fold model to this pack's own samples.
+     *
+     * <p>The first 30 rounds run on their own ({\@code 自主对齐}), then every further round is
+     * followed by an audition so the singer decides whether one more round is worth it. Nothing is
+     * written until "save", so a bad training run never overwrites the installed pack.</p>
+     */
+    // ---------------------------------------------------- 声带实时状态（右下角）
+
+    /** what the corner monitor polls each frame: is a fold sounding, at which pitch, with which model */
+    private final com.dsh.v4tune.ui.FoldMonitorView.Source foldSource =
+            new com.dsh.v4tune.ui.FoldMonitorView.Source() {
+        public boolean foldActive() {
+            if (engine == null) return false;
+            return engine.isPlaying() || System.currentTimeMillis() < foldAuditionUntilMs;
+        }
+        public int foldPitchKey() { return foldPitchAtPlayhead(); }
+        public VoiceModel.StickParams foldParams() {
+            VoiceModel v = foldVoice();
+            if (v == null) return null;
+            if (v.stick == null) v.stick = new VoiceModel.StickParams();
+            return v.stick;
+        }
+        public boolean foldTrained() {
+            VoiceModel v = foldVoice();
+            return v != null && v.stickActive();
+        }
+    };
+
+    /**
+     * The singer whose folds the monitor draws. While a song plays that is the singer of the part
+     * under the playhead (a track can carry more than one bank), otherwise the selected one.
+     */
+    private VoiceModel foldVoice() {
+        if (engine != null && engine.isPlaying() && song != null) {
+            long tick = engine.playTick();
+            for (com.dsh.v4tune.model.Track t : song.tracks) {
+                if (t.audio || t.mute) continue;
+                for (Part p : t.parts) {
+                    if (tick < p.pos || tick >= p.pos + Math.max(1L, p.dur)) continue;
+                    VoiceModel vm = AudioEngine.modelFor(song.voice(p.bs, p.pc), currentVoice);
+                    if (vm != null) return vm;
+                }
+            }
+        }
+        return currentVoice;
+    }
+
+    /** MIDI key of the note under the playback cursor; -1 on a rest or when nothing sounds */
+    private int foldPitchAtPlayhead() {
+        if (engine == null || !engine.isPlaying() || song == null) {
+            return System.currentTimeMillis() < foldAuditionUntilMs ? 60 : -1;   // audition = middle C
+        }
+        long tick = engine.playTick();
+        Note memo = foldNote;
+        if (memo != null && tick >= memo.pos && tick < memo.pos + Math.max(1L, memo.dur)) return memo.key;
+        for (com.dsh.v4tune.model.Track t : song.tracks) {
+            if (t.audio || t.mute) continue;
+            for (Part p : t.parts) {
+                if (tick < p.pos || tick >= p.pos + Math.max(1L, p.dur)) continue;
+                for (Note q : p.notes) {
+                    if (tick >= q.pos && tick < q.pos + Math.max(1L, q.dur)) {
+                        foldNote = q;
+                        return q.key;
+                    }
+                }
+            }
+        }
+        return -1;
+    }
+
+    /** applies the setting to the live view (null before the UI exists) */
+    private void applyFoldMonitorVisibility() {
+        if (foldMonitor == null) return;
+        foldMonitor.setVisibility(foldMonitorOn ? View.VISIBLE : View.GONE);
+        if (foldMonitorOn) foldMonitor.invalidate();
+    }
+
+    private void stickDialog() {
+        final VoiceModel vm = currentVoice;
+        final com.dsh.v4tune.synth.StickTrainer trainer =
+                (vm == null) ? null : com.dsh.v4tune.synth.StickTrainer.create(vm);
+
+        final LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(14), dp(10), dp(14), dp(10));
+
+        TextView intro = new TextView(this);
+        intro.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+        intro.setTextColor(Theme.TEXT_DIM);
+        intro.setText(trainer == null ? L.t("stick.needbank") : L.t("stick.intro"));
+        box.addView(intro);
+
+        final TextView line = new TextView(this);
+        line.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
+        line.setTextColor(Theme.TEXT);
+        line.setPadding(0, dp(8), 0, dp(8));
+        line.setText(trainer == null ? "" : (L.t("stick.engine") + " · " + singerName(vm)));
+        box.addView(line);
+
+        final Dialog dlg = new Dialog(this);
+        final boolean[] busy = new boolean[]{false};
+
+        final Button bAuto = small(L.t("stick.auto"));
+        final Button bOne = small(L.t("stick.one"));
+        final Button bListen = small(L.t("stick.audition"));
+        final Button bSave = small(L.t("stick.save"));
+
+        LinearLayout row1 = new LinearLayout(this);
+        row1.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams l1 = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        l1.setMargins(dp(3), dp(2), dp(3), dp(2));
+        LinearLayout.LayoutParams l2 = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        l2.setMargins(dp(3), dp(2), dp(3), dp(2));
+        row1.addView(bAuto, l1);
+        row1.addView(bOne, l2);
+        box.addView(row1);
+
+        LinearLayout row2 = new LinearLayout(this);
+        row2.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams l3 = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        l3.setMargins(dp(3), dp(2), dp(3), dp(2));
+        LinearLayout.LayoutParams l4 = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        l4.setMargins(dp(3), dp(2), dp(3), dp(2));
+        row2.addView(bListen, l3);
+        row2.addView(bSave, l4);
+        box.addView(row2);
+
+        Button bClose = small(L.t("stick.close"));
+        box.addView(bClose, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        if (trainer == null) {
+            bAuto.setEnabled(false);
+            bOne.setEnabled(false);
+        } else {
+            // resume where a saved .v4stick left off
+            trainer.pullFromModel();
+            if (trainer.round() > 0) {
+                line.setText(String.format(java.util.Locale.US, L.t("stick.rounds"),
+                        trainer.round(), trainer.error()));
+            }
+        }
+
+        bAuto.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                if (busy[0] || trainer == null) return;
+                busy[0] = true;
+                bAuto.setEnabled(false);
+                bOne.setEnabled(false);
+                new Thread(new Runnable() {
+                    public void run() {
+                        String err = null;
+                        try {
+                            for (int i = 0; i < 30; i++) {
+                                final int n = i + 1;
+                                final double e = trainer.epoch();
+                                runOnUiThread(new Runnable() {
+                                    public void run() {
+                                        line.setText(String.format(java.util.Locale.US,
+                                                L.t("stick.rounds"), n, e));
+                                    }
+                                });
+                            }
+                        } catch (Throwable t) {
+                            err = String.valueOf(t);
+                        }
+                        final String fe = err;
+                        runOnUiThread(new Runnable() {
+                            public void run() {
+                                busy[0] = false;
+                                bAuto.setEnabled(true);
+                                bOne.setEnabled(true);
+                                if (fe != null) {
+                                    status(L.t("stick.fail", fe));
+                                    return;
+                                }
+                                status(L.t("stick.done30"));
+                                line.setText(String.format(java.util.Locale.US, L.t("stick.rounds"),
+                                        trainer.round(), trainer.error()));
+                                android.util.Log.i("V4Tune", "bristick " + trainer.summary());
+                            }
+                        });
+                    }
+                }).start();
+            }
+        });
+
+        bOne.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                if (busy[0] || trainer == null) return;
+                busy[0] = true;
+                bOne.setEnabled(false);
+                new Thread(new Runnable() {
+                    public void run() {
+                        final double e;
+                        String err = null;
+                        double ee = -1;
+                        try {
+                            ee = trainer.epoch();
+                        } catch (Throwable t) {
+                            err = String.valueOf(t);
+                        }
+                        e = ee;
+                        final String fe = err;
+                        runOnUiThread(new Runnable() {
+                            public void run() {
+                                busy[0] = false;
+                                bOne.setEnabled(true);
+                                if (fe != null) {
+                                    status(L.t("stick.fail", fe));
+                                    return;
+                                }
+                                line.setText(String.format(java.util.Locale.US, L.t("stick.rounds"),
+                                        trainer.round(), e));
+                                android.util.Log.i("V4Tune", "bristick " + trainer.summary());
+                                auditionStick(vm);
+                                // one round is done: audition already played, now ask whether to go on
+                                com.dsh.v4tune.ui.Dialogs.builder(MainActivity.this)
+                                        .setTitle(L.t("stick.title"))
+                                        .setMessage(String.format(java.util.Locale.US,
+                                                L.t("stick.rounds"), trainer.round(), e))
+                                        .setPositiveButton(L.t("stick.one"), new DialogInterface.OnClickListener() {
+                                            public void onClick(DialogInterface d, int w) {
+                                                bOne.performClick();
+                                            }
+                                        })
+                                        .setNegativeButton(L.t("stick.close"), null)
+                                        .show();
+                            }
+                        });
+                    }
+                }).start();
+            }
+        });
+
+        bListen.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                if (vm == null) return;
+                status(L.t("stick.playing"));
+                auditionStick(vm);
+            }
+        });
+
+        bSave.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                if (vm == null) return;
+                boolean savedBank = vm.stickBank;
+                String oldId = vm.id, oldName = vm.name, oldEn = vm.nameEn, oldJa = vm.nameJa, oldComp = vm.compID;
+                try {
+                    if (vm.stick == null) vm.stick = new VoiceModel.StickParams();
+                    vm.stick.clampAll();
+                    // A .v4stick bank is a singer of its own kind: give it its own id / name /
+                    // compID. Sharing the source identity made the library drop it as a duplicate
+                    // of the .v4voice it was trained from, and AudioEngine.modelFor() would keep
+                    // resolving the part back to that source pack.
+                    String base = (oldId == null || oldId.isEmpty()) ? "stick" : oldId;
+                    if (base.endsWith("-stick")) base = base.substring(0, base.length() - 6);
+                    String sid = base + "-stick";
+                    String dn = (oldName == null || oldName.isEmpty()) ? "Voice" : oldName;
+                    vm.id = sid;
+                    vm.compID = (oldComp == null ? "" : oldComp) + "_STICK";
+                    vm.name = dn + "（声带）";
+                    vm.nameEn = ((oldEn == null || oldEn.isEmpty()) ? dn : oldEn) + " (fold)";
+                    vm.nameJa = ((oldJa == null || oldJa.isEmpty()) ? dn : oldJa) + "（声帯）";
+                    vm.stickBank = true;                       // so the pack is written as .v4stick
+                    java.io.File dir = com.dsh.v4tune.io.Storage.voicebanks(MainActivity.this);
+                    java.io.File out = new java.io.File(dir, sid + com.dsh.v4tune.synth.VoicePack.EXT_STICK);
+                    java.io.File tmp = new java.io.File(dir,
+                            ".stick-" + Long.toHexString(System.nanoTime()) + ".tmp");
+                    com.dsh.v4tune.synth.VoicePack.write(tmp, vm,
+                            "BriStick: vocal-fold parameters trained on this pack's own samples.");
+                    if (out.exists() && !out.delete()) throw new java.io.IOException("cannot replace " + out.getName());
+                    if (!tmp.renameTo(out)) {                  // cross-device / locked fallback
+                        java.io.FileInputStream fin = new java.io.FileInputStream(tmp);
+                        try {
+                            java.io.FileOutputStream fout = new java.io.FileOutputStream(out);
+                            try {
+                                byte[] buf = new byte[8192];
+                                int n;
+                                while ((n = fin.read(buf)) > 0) fout.write(buf, 0, n);
+                            } finally { fout.close(); }
+                        } finally { fin.close(); }
+                        tmp.delete();
+                    }
+                    android.util.Log.i("V4Tune", "bristick saved " + out.getName() + " (" + out.length() + " B)"
+                            + " rounds=" + vm.stick.rounds + " err=" + vm.stick.errorDb);
+                    status(L.t("stick.saved", out.getName()));
+                    toast(out.getName());
+                    reloadPacks(false);
+                } catch (Throwable t) {
+                    status(L.t("stick.fail", String.valueOf(t)));
+                } finally {
+                    vm.stickBank = savedBank;
+                    vm.id = oldId;
+                    vm.name = oldName; vm.nameEn = oldEn; vm.nameJa = oldJa;
+                    vm.compID = oldComp;
+                }
+            }
+        });
+
+        bClose.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                dlg.dismiss();
+            }
+        });
+
+        // the content is taller than a phone screen, so it must scroll: a bare wrap_content
+        // window clips the last row (the close button collapsed to a 14px strip)
+        com.dsh.v4tune.ui.FitScrollView scroll = new com.dsh.v4tune.ui.FitScrollView(this, 0.86f);
+        scroll.addView(box);
+        dlg.setContentView(scroll);
+        Window win = dlg.getWindow();
+        if (win != null) {
+            win.setBackgroundDrawable(Theme.card(this, Theme.PANEL));
+            win.setLayout(dp(isLandscape() ? 420 : 320), ViewGroup.LayoutParams.WRAP_CONTENT);
+        }
+        dlg.show();
+    }
+
+    /**
+     * Presses one key through the BriStick path. The pack is temporarily flagged as a stick bank so
+     * this auditions exactly what will be heard after saving, then the flag is restored.
+     */
+    /**
+     * Writes the project, and when the target cannot be opened for writing because another uid owns
+     * it (a leftover from an adb push, mode 0644), deletes it and writes again: the directory is
+     * ours, so unlink succeeds even when open() is refused. Without this the autosave reported
+     * "open failed: EACCES" on every edit and the project silently stopped being saved.
+     */
+    private void saveNativeRecovering(File target, com.dsh.v4tune.model.Song snapshot) throws Exception {
+        try {
+            ProjectIO.saveNative(target, snapshot);
+        } catch (Throwable t) {
+            if (target != null && target.exists() && target.delete()) {
+                android.util.Log.i("V4Tune", "autosave: removed unwritable " + target.getName() + " and rewrote");
+                ProjectIO.saveNative(target, snapshot);
+            } else {
+                throw t;
+            }
+        }
+    }
+
+    private void auditionStick(final VoiceModel vm) {
+        if (vm == null) return;
+        // Rendering a whole second through the vocal-fold model and then writing it to an
+        // AudioTrack blocks for the length of the sound: on the UI thread that reads as "the
+        // button does nothing". Both steps run on a worker thread and leave a log line, so a
+        // silent audition (peak 0) is distinguishable from a failed one.
+        new Thread(new Runnable() {
+            public void run() {
+                final boolean saved = vm.stickBank;
+                float[] pcm = null;
+                String err = null;
+                try {
+                    vm.stickBank = true;
+                    pcm = AudioEngine.renderKey(vm, 60);
+                } catch (Throwable t) {
+                    err = String.valueOf(t);
+                } finally {
+                    vm.stickBank = saved;
+                }
+                if (err != null) {
+                    final String fe = err;
+                    android.util.Log.e("V4Tune", "stick audition failed: " + fe);
+                    runOnUiThread(new Runnable() {
+                        public void run() { status(L.t("stick.fail", fe)); }
+                    });
+                    return;
+                }
+                float pk = 0f;
+                if (pcm != null) for (float v : pcm) { float a = Math.abs(v); if (a > pk) pk = a; }
+                final float peak = pk;
+                final int len = pcm == null ? 0 : pcm.length;
+                android.util.Log.i("V4Tune", "stick audition len=" + len
+                        + " sec=" + (len * 1000L / Math.max(1, AudioEngine.SR)) / 1000.0
+                        + " rawPeak=" + com.dsh.v4tune.synth.Renderer.lastStickPeak
+                        + " peak=" + peak);
+                // the corner monitor follows this window: an audition has no playhead
+                foldAuditionUntilMs = System.currentTimeMillis()
+                        + (len * 1000L / Math.max(1, AudioEngine.SR)) + 250L;
+                try {
+                    engine.audition(pcm, AudioEngine.SR);
+                } catch (Throwable t) {
+                    android.util.Log.e("V4Tune", "stick audition play failed: " + t);
+                }
+                runOnUiThread(new Runnable() {
+                    public void run() {
+                        status("试听中 · " + (len * 1000L / Math.max(1, AudioEngine.SR)) / 1000.0
+                                + " 秒 · 峰值 " + String.format(java.util.Locale.US, "%.2f", peak));
+                    }
+                });
+            }
+        }, "stick-audition").start();
+    }
+
+    /** entry point for the voicebank wizard: the BriStick panel lives with the other bank tools */
+    public void openStickDialog() { stickDialog(); }
+
+    // -------------------------------------------------------------- 快速分享
+
+    /** one file in, one share sheet out: no upload, no account */
+    private void quickShareSheet() {
+        final Dialog dlg = new Dialog(this);
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(14), dp(10), dp(14), dp(10));
+        TextView head = new TextView(this);
+        head.setText(L.t("share.title"));
+        head.setTextColor(Theme.ACCENT);
+        head.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f);
+        head.setTypeface(head.getTypeface(), android.graphics.Typeface.BOLD);
+        box.addView(head);
+        TextView hint = new TextView(this);
+        hint.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
+        hint.setTextColor(Theme.TEXT_DIM);
+        hint.setPadding(0, dp(4), 0, dp(8));
+        hint.setText(L.t("share.hint"));
+        box.addView(hint);
+
+        Button bProj = small(L.t("share.project"));
+        Button bBank = small(L.t("share.voicebank"));
+        box.addView(bProj, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        box.addView(bBank, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        Button bClose = small(L.t("dlg.cancel"));
+        box.addView(bClose, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        bProj.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                dlg.dismiss();
+                shareProjectFile();
+            }
+        });
+        bBank.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                dlg.dismiss();
+                shareVoicebankFile();
+            }
+        });
+        bClose.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) { dlg.dismiss(); }
+        });
+
+        dlg.setContentView(box);
+        Window win = dlg.getWindow();
+        if (win != null) {
+            win.setBackgroundDrawable(Theme.card(this, Theme.PANEL));
+            win.setLayout(dp(300), ViewGroup.LayoutParams.WRAP_CONTENT);
+        }
+        dlg.show();
+    }
+
+    /** writes the open project into the share folder and opens the system share sheet on it */
+    private void shareProjectFile() {
+        try {
+            java.io.File tmp = new java.io.File(com.dsh.v4tune.io.ShareKit.dir(this),
+                    "proj-" + System.nanoTime() + ".vsqx");
+            com.dsh.v4tune.io.ProjectIO.savePath(tmp, song);
+            java.io.File staged = com.dsh.v4tune.io.ShareKit.stage(this, tmp,
+                    com.dsh.v4tune.io.ProjectIO.sanitize(projectName) + ".vsqx");
+            try { tmp.delete(); } catch (Throwable ignored) { }
+            if (staged == null) { status(L.t("share.none")); return; }
+            shareFile(staged);
+            status(L.t("share.ok", staged.getName()));
+        } catch (Throwable t) {
+            status(L.t("share.fail", String.valueOf(t)));
+        }
+    }
+
+    /** shares the installed pack of the current singer (whatever container it uses) */
+    private void shareVoicebankFile() {
+        try {
+            if (currentVoice == null || currentVoice.id == null) {
+                status(L.t("share.none"));
+                return;
+            }
+            java.io.File src = packStore.fileFor(currentVoice.id);
+            java.io.File staged = com.dsh.v4tune.io.ShareKit.stage(this, src, src == null ? null : src.getName());
+            if (staged == null) { status(L.t("share.fail", src == null ? "no file" : src.getName())); return; }
+            shareFile(staged);
+            status(L.t("share.ok", staged.getName()));
+        } catch (Throwable t) {
+            status(L.t("share.fail", String.valueOf(t)));
+        }
+    }
+
+    private void shareFile(java.io.File f) {
+        try {
+            Intent it = com.dsh.v4tune.io.ShareKit.intent(this, f,
+                    com.dsh.v4tune.io.ShareKit.mimeOf(f.getName()));
+            Intent chooser = Intent.createChooser(it, L.t("share.title"));
+            startActivity(chooser);
+        } catch (Throwable t) {
+            status(L.t("share.fail", String.valueOf(t)));
+        }
+    }
+
 
     /** where every file goes, and how to get the folder writable */
     private void showRootHelp() {
@@ -4426,7 +5245,12 @@ public class MainActivity extends Activity implements PianoRollView.Listener {
             sb.append("旧格式声库（无实测谐波）");
         }
         sb.append(" · ");
-        if (v.neuralBank) sb.append(v.neural != null ? "BriNeting 神经" : "BriNeting（需训练基座）");
+        if (v.stickBank) {
+            if (v.stick == null) sb.append("BriStick 声带模型（默认参数）");
+            else sb.append(String.format(java.util.Locale.US,
+                    "BriStick 声带 · 训练 %d 轮 · %.2f dB", v.stick.rounds, v.stick.errorDb));
+        }
+        else if (v.neuralBank) sb.append(v.neural != null ? "BriNeting 神经" : "BriNeting（需训练基座）");
         else sb.append(v.neuralEnabled ? "BriNeting 神经合成" : "传统谐波");
         try {
             File f = packStore.fileFor(v.id);
@@ -4488,6 +5312,23 @@ public class MainActivity extends Activity implements PianoRollView.Listener {
     }
 
     /** delete one imported bank, together with the neural weights that belonged to it */
+    /**
+     * Deletes a pack id from EVERY folder the loader reads: the installed store and the
+     * BriVoice_root/voicebanks folder packs are dropped into (and where a .v4stick is saved).
+     * Deleting only from the store left the file behind, so the row came back on the next load.
+     */
+    private boolean deletePackEverywhere(String id) {
+        boolean any = false;
+        try { any = packStore.delete(id); } catch (Throwable t) { android.util.Log.w("V4Tune", "delete store pack: " + t); }
+        try {
+            File extra = Storage.voicebanks(this);
+            if (!extra.equals(packStore.directory())) {
+                if (new com.dsh.v4tune.io.PackStore(extra).delete(id)) any = true;
+            }
+        } catch (Throwable t) { android.util.Log.w("V4Tune", "delete extra pack: " + t); }
+        return any;
+    }
+
     private void deleteBank(final VoiceModel v) {
         if (v == null) return;
         com.dsh.v4tune.ui.Dialogs.builder(this)
@@ -4496,7 +5337,7 @@ public class MainActivity extends Activity implements PianoRollView.Listener {
                 .setPositiveButton(L.t("dlg.delete"), new DialogInterface.OnClickListener() {
                     public void onClick(DialogInterface dd, int w) {
                         String gone = singerName(v);
-                        boolean ok = packStore.delete(v.id);
+                        boolean ok = deletePackEverywhere(v.id);
                         neuralFile(v).delete();
                         setBankAlias(v, "");
                         reloadPacks(false);
@@ -5793,6 +6634,7 @@ public class MainActivity extends Activity implements PianoRollView.Listener {
         super.onActivityResult(req, res, data);
         android.util.Log.i("V4Tune", "onActivityResult req=" + req + " res=" + res + " data=" + (data != null));
         if (res != RESULT_OK || data == null) return;
+        if (req == REQ_REC) { startScreenRecord(res, data); return; }
         if (req == REQ_CUSTOM_SAMPLES) { addCustomSamples(data); return; }
         Uri uri = null;
         try {
@@ -7985,6 +8827,21 @@ public class MainActivity extends Activity implements PianoRollView.Listener {
                 + "BriVoice 只在本机测量谐波、帧序列和首辅音噪声，再训练神经连接模型。包内会带上立绘、采样、神经参数和 record.json 录音记录。");
         desc.setTextColor(Theme.TEXT_DIM);
         desc.setTextSize(12.5f);
+        // BriStick belongs to bank making, not to the editor's toolbar: it is another way to
+        // derive a singable bank (a vocal-fold model fitted to this pack's own samples).
+        Button stickBtn = new Button(this);
+        stickBtn.setText(L.t("stick.entry"));
+        stickBtn.setAllCaps(false);
+        stickBtn.setTextSize(13.5f);
+        LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        slp.setMargins(0, dp(8), 0, dp(2));
+        stickBtn.setLayoutParams(slp);
+        stickBtn.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) { stickDialog(); }
+        });
+        box.addView(stickBtn);
+
         box.addView(desc);
 
         Button guide = new Button(this);
@@ -8503,7 +9360,7 @@ public class MainActivity extends Activity implements PianoRollView.Listener {
     }
 
     /** every extension the reader understands; used to keep project names free of them */
-    private static final String[] PROJECT_EXTS = {".vsqx", ".vsq", ".ustx", ".ust", ".mid", ".midi", ".svip3"};
+    private static final String[] PROJECT_EXTS = {".vsqx", ".vsq", ".vpr", ".vprx", ".ustx", ".ust", ".mid", ".midi", ".svip3"};
 
     /** "primary:BriVoice_root/projects/song.vsqx" -> "song": old builds stored SAF document ids as names */
     private static String displayName(String raw) {
@@ -8931,6 +9788,26 @@ public class MainActivity extends Activity implements PianoRollView.Listener {
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
         box.setPadding(dp(18), dp(8), dp(18), dp(8));
+
+        // 声带实时状态：放在最上面，手机上不用滚到最底就能开关
+        final CheckBox foldChk = new CheckBox(this);
+        foldChk.setText("右下角显示声带实时状态（开度 / 气流 / 张力）");
+        foldChk.setChecked(foldMonitorOn);
+        box.addView(foldChk);
+        TextView foldDesc = new TextView(this);
+        foldDesc.setText("播放或试听时，右下角会画出两片声带的张开闭合、声门开度曲线和当前音高；选的是声带声库（.v4stick）时，画的就是那个声库训练出来的参数。");
+        foldDesc.setTextColor(Theme.TEXT_DIM);
+        foldDesc.setTextSize(12f);
+        foldDesc.setPadding(dp(4), 0, 0, dp(8));
+        box.addView(foldDesc);
+        foldChk.setOnCheckedChangeListener(new android.widget.CompoundButton.OnCheckedChangeListener() {
+            public void onCheckedChanged(android.widget.CompoundButton b, boolean on) {
+                foldMonitorOn = on;
+                getSharedPreferences("brivoice", MODE_PRIVATE).edit().putBoolean("foldmonitor", on).apply();
+                applyFoldMonitorVisibility();
+                status(on ? "声带实时状态已打开（右下角）" : "声带实时状态已关闭");
+            }
+        });
 
         final CheckBox lock = new CheckBox(this);
         lock.setText(L.t("set.phoneme.lock"));
@@ -9589,6 +10466,7 @@ public class MainActivity extends Activity implements PianoRollView.Listener {
         StringBuilder sb = new StringBuilder();
         sb.append(L.t("about.line.app")).append("\n\n");
         sb.append(L.t("about.line.formats")).append("\n");
+        sb.append(L.t("about.line.fmt5")).append("\n");
         sb.append(L.t("about.line.fmt4")).append("\n");
         sb.append(L.t("about.line.fmt3")).append("\n");
         sb.append(L.t("about.line.fmt2")).append("\n");
@@ -9639,6 +10517,7 @@ public class MainActivity extends Activity implements PianoRollView.Listener {
 
     @Override
     public void onBackPressed() {
+        if (performing) { exitPerformance(); return; }
         if (engine.isPlaying()) { stopPlay(); return; }
         // inside a project, "back" means back to the title screen, not out of the app
         if (startScreen == null || !startScreen.isShowing()) { showStartScreen(); return; }

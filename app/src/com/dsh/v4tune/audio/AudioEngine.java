@@ -771,8 +771,13 @@ public class AudioEngine {
                 if (v > 1) v = 1; else if (v < -1) v = -1;
                 s16[i] = (short) (v * 32000);
             }
-            auditionTrack.write(s16, 0, s16.length);
-        } catch (Throwable ignored) {
+            int wrote = auditionTrack.write(s16, 0, s16.length);
+            // A write that returns <= 0 (or a track stuck out of PLAYING) was previously swallowed
+            // by the catch below, which is why a dead audition looked exactly like a working one.
+            android.util.Log.i("V4Tune", "audition write=" + wrote + "/" + s16.length
+                    + " state=" + auditionTrack.getPlayState() + " rate=" + sampleRate);
+        } catch (Throwable t) {
+            android.util.Log.e("V4Tune", "audition failed: " + t, t);
         }
     }
 

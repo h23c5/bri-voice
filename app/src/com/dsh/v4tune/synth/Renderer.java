@@ -39,6 +39,11 @@ public class Renderer {
         public double confidenceFloor = 0.85;
         /** true = follow the stored measured band only; no glide / synthetic envelope */
         public boolean sampleFaithful = false;
+        /** White-flow aspiration band-limit for the physical vocal folds (0 bypasses aspiration). */
+        public double stickAspirationScale = 1.0;
+        public double stickAspirationCutoffHz = 0.0;
+        public boolean stickAspirationPost = false;
+        public double stickAspirationPostGain = 0.10;
     }
 
     /** resolved phoneme segment inside the output buffer */
@@ -55,6 +60,8 @@ public class Renderer {
     static final double CTRL_MS = 1.0;
     /** level trim for the measured-harmonic path (see HarmonicVoice.TARGET_RMS) */
     static final double HARMONIC_GAIN = 0.20;
+    /** Keep most of BriStick's physical fold source, borrowing just enough of the singer's take. */
+    private static final double STICK_REFERENCE_MIX = 0.18;
     /** level of the measured-noise path, matched to the formant path it replaces */
     // Conservative level: the measured path follows the formant path's RMS, but its spectrum is much
     // brighter (a real /s/ lives at 5-8 kHz) and at parity it reads as a hiss in front of the note.
@@ -462,9 +469,32 @@ public class Renderer {
             f0c[ci] = (float) pitchHz(song, part, notes, vm, s / (double) fs);
         }
 
+        // BriStick uses the fold-model excitation for the periodic source. Measured singer partials
+        // remain available as a quiet timbre reference; the frame engine never replaces the folds.
+        final boolean stick = vm.stickBank;
         VoiceSource src = new VoiceSource();
         src.setSampleRate(fs);
         src.reset();
+        StickVoice stickSrc = null;
+        if (stick) {
+            stickSrc = new StickVoice();
+            stickSrc.setSampleRate(fs);
+            VoiceModel.StickParams sp = (vm.stick != null) ? vm.stick : new VoiceModel.StickParams();
+            sp.clampAll();
+            stickSrc.setPressure(sp.pressure);
+            stickSrc.setTension(sp.tension);
+            stickSrc.setMassRatio(sp.massRatio);
+            stickSrc.setStiffRatio(sp.stiffRatio);
+            stickSrc.setCoupling(sp.coupling);
+            stickSrc.setDamping(sp.damp1, sp.damp2);
+            stickSrc.setAsymmetry(sp.asymmetry);
+            stickSrc.setLeak(sp.leak);
+            stickSrc.setBalanceDb(sp.balance);
+            stickSrc.setAspiration(cfg.stickAspirationScale, cfg.stickAspirationCutoffHz);
+            stickSrc.setAspirationPost(cfg.stickAspirationPost, cfg.stickAspirationPostGain);
+            stickSrc.reset();
+            android.util.Log.i("V4Tune", "bristick active: " + vm.id + " P=" + sp.pressure);
+        }
         FormantFilter ff = new FormantFilter();
         ff.setSampleRate(fs);
         ff.reset();
@@ -487,11 +517,17 @@ public class Renderer {
                 && (vm.harmonics.size() > 0 || (vm.neural != null && vm.neuralEnabled))) {
             hv = new HarmonicVoice();
             ns = new NoiseShape();
-            fv = new FrameVoice();
-            fv.setSampleRate(fs);
+            fv = (frameSequence && !stick) ? new FrameVoice() : null;
+            if (fv != null) fv.setSampleRate(fs);
             ns.setSampleRate(fs);
             hv.setSampleRate(fs);
             hv.reset();
+        }
+        final NeuralBandScratch neuralScratch = (hv != null && vm.neural != null && vm.neuralEnabled)
+                ? NEURAL_BANDS.get() : null;
+        if (neuralScratch != null) {
+            neuralScratch.ensure(vm.harmonicFreqs.length);
+            neuralScratch.reset();
         }
         // A nasal coda lives only in the measured band: Mandarin writes the rime as one phoneme
         // (a_n), so if the bank trained that rime from the plain vowel there is no coda left and
@@ -654,12 +690,21 @@ public class Renderer {
                     } else {
                         nasalTarget = 0.0;
                     }
-                    VoiceModel.HarmonicBand b1 = neuralBand(vm, cur.sym, f0, pv[8], segPos);
+                    int neuralTick = i / ctlStep;
+                    VoiceModel.HarmonicBand b1 = (neuralScratch != null)
+                            ? neuralBand(vm, cur.sym, f0, pv[8], segPos,
+                                    neuralScratch.current, neuralScratch.currentMeasured,
+                                    neuralScratch.currentCache, neuralTick)
+                            : null;
                     if (b1 == null) b1 = vm.bandFor(cur.sym, f0, pv[8]);
                     VoiceModel.HarmonicBand b2 = null;
-                    if (next != null) {
-                        b2 = neuralBand(vm, next.sym, f0, pv[8], segPos);
+                    if (next != null && remain < trans && neuralScratch != null) {
+                        b2 = neuralBand(vm, next.sym, f0, pv[8], segPos,
+                                neuralScratch.next, neuralScratch.nextMeasured,
+                                neuralScratch.nextCache, neuralTick);
                         if (b2 == null) b2 = vm.bandFor(next.sym, f0, pv[8]);
+                    } else if (next != null) {
+                        b2 = vm.bandFor(next.sym, f0, pv[8]);
                     }
                     boolean voicedCur = isVoiced(cur);
                     double w2 = 0;
@@ -829,7 +874,14 @@ public class Renderer {
                 oq = clamp(oq + 0.06, 0.25, 0.95);
             }
 
-            float exc = src.sample(f0, oq, tilt, breath * 0.35);
+            float exc;
+            if (stickSrc != null) {
+                // the fold model's own mechanics replace the pulse table: pressure/tension come
+                // from the trained parameters, the note's pitch is the only per-sample input
+                exc = stickSrc.sample(f0);
+            } else {
+                exc = src.sample(f0, oq, tilt, breath * 0.35);
+            }
             // voicing is a property of the phoneme, not a constant: the glottal pulse used to run at
             // full level for every segment, so a voiceless stop or fricative was sung *with* voicing
             // and its place cue was buried under a voiced blip (p/t/k measured 0.5 dB apart).
@@ -851,7 +903,26 @@ public class Renderer {
             if (nsTarget == 0.0 && nsMix == 0.0) nsWasSilent = true;
 
             float y;
-            if (frameSequence && fv != null && fv.isActive()) {
+            if (stick) {
+                // Fold-model first, with a small measured singer-spectrum reference. This keeps
+                // the physical source dominant while correcting the spectral identity that the
+                // phone-side physical tract alone cannot fit to a particular recording.
+                // Respect the same harmonic-path weight that gates the conventional branch.
+                // During a stop release hw is already near 1 (the next vowel's harmonic table is
+                // taking over); passing the full fricative burst into the fold path produced the
+                // 0.68-peak t_h/t explosions in the built-in demo. Fade the fricative noise with
+                // (1-hw), and weight the measured reference by hw so an unvoiced consonant does
+                // not carry a frozen vowel table.
+                float fold = ff.filter(exc, noise * (float) (1.0 - hw));
+                if (hv != null && hw > 0.0001 && hv.isActive()) {
+                    float measured = hv.sample() * (float) HARMONIC_GAIN;
+                    double refWeight = STICK_REFERENCE_MIX * hw;
+                    y = (float) (fold * (1.0 - refWeight) + measured * refWeight);
+                } else {
+                    y = fold;
+                    if (hv != null) hv.sample();
+                }
+            } else if (frameSequence && fv != null && fv.isActive()) {
                 // one real measured frame per hop, concatenated by overlap-add
                 y = fv.sample();
                 if (hv != null) hv.sample();   // keep the phase running for the fallback path
@@ -958,8 +1029,16 @@ public class Renderer {
             double v = out[i] * cfg.masterGain;
             out[i] = (float) (Math.tanh(v * 1.1) * 0.95);
         }
+        if (stick) {
+            float pk = 0f;
+            for (int i = 0; i < n; i++) { float m = Math.abs(out[i]); if (m > pk) pk = m; }
+            lastStickPeak = pk; // diagnostic only: preserve true source loudness for fair A/B fitting
+        }
         return out;
     }
+
+    /** pre-normalisation peak of the last BriStick pass, for the audition log */
+    public static float lastStickPeak = 0f;
 
     // ------------------------------------------------------------- segmenting
 
@@ -1695,8 +1774,39 @@ public class Renderer {
 
     private static boolean SAMPLED_LOGGED;
 
+    /** Two independent reusable bands: current and next overlap during coarticulation. */
+    private static final ThreadLocal<NeuralBandScratch> NEURAL_BANDS = new ThreadLocal<NeuralBandScratch>() {
+        protected NeuralBandScratch initialValue() { return new NeuralBandScratch(); }
+    };
+    public static volatile long neuralPredictionCount = 0;
+    private static final class NeuralBandScratch {
+        final VoiceModel.HarmonicBand current = new VoiceModel.HarmonicBand();
+        final VoiceModel.HarmonicBand next = new VoiceModel.HarmonicBand();
+        double[] currentMeasured = new double[0];
+        double[] nextMeasured = new double[0];
+        final NeuralBandCache currentCache = new NeuralBandCache();
+        final NeuralBandCache nextCache = new NeuralBandCache();
+        void reset() { currentCache.invalidate(); nextCache.invalidate(); }
+        void ensure(int n) {
+            if (current.db == null || current.db.length != n) current.db = new double[n];
+            if (next.db == null || next.db.length != n) next.db = new double[n];
+            if (currentMeasured.length != n) currentMeasured = new double[n];
+            if (nextMeasured.length != n) nextMeasured = new double[n];
+        }
+    }
+
+    private static final class NeuralBandCache {
+        String sym = "";
+        int tick = -1000000;
+        double f0, dyn, pos;
+        boolean valid;
+        void invalidate() { valid = false; sym = ""; tick = -1000000; }
+    }
+
     private static VoiceModel.HarmonicBand neuralBand(VoiceModel vm, String sym, double f0,
-                                                      double dyn, double pos) {
+                                                      double dyn, double pos,
+                                                      VoiceModel.HarmonicBand out, double[] measured,
+                                                      NeuralBandCache cache, int tick) {
         if (vm.neural == null || !vm.neuralEnabled || sym == null || !vm.neural.hasSymbol(sym)) return null;
         // The take's own drift is damped on the MEASURED path (see steadyCurve). The same
         // contraction was tried here and measured WORSE: the neural prediction cancels most of the
@@ -1707,10 +1817,14 @@ public class Renderer {
             android.util.Log.i("V4Tune", "neural voice active: " + vm.id + " first=" + sym);
         }
         if (!isVoiced(PhonemeTable.getOrDefault(sym))) return null;
-        VoiceModel.HarmonicBand b = new VoiceModel.HarmonicBand();
+        VoiceModel.HarmonicBand b = out;
         b.f0 = f0;
         b.dyn = dyn;
-        b.db = new double[vm.harmonicFreqs.length];
+        if (cache.valid && sym.equals(cache.sym) && tick - cache.tick < 4
+                && Math.abs(f0 - cache.f0) < cache.f0 * 0.015
+                && Math.abs(dyn - cache.dyn) < 0.025
+                && Math.abs(pos - cache.pos) < 0.035) return b;
+        neuralPredictionCount++;
         if (!vm.neural.predictForGrid(sym, f0, dyn, pos, vm.harmonicFreqs, b.db)) return null;
         // v9.3.2: keep part of the singer's own measured envelope. The neural model generalises
         // across f0/position but a little measured detail preserves the individual formants that
@@ -1719,7 +1833,6 @@ public class Renderer {
         if (mix < 0.999) {
             VoiceModel.HarmonicBand m = vm.bandFor(sym, f0, dyn);
             if (m != null) {
-                double[] measured = new double[b.db.length];
                 m.curveAt(pos, measured);
                 for (int k = 0; k < b.db.length; k++) {
                     double v = measured[k];
@@ -1728,6 +1841,8 @@ public class Renderer {
                 }
             }
         }
+        cache.sym = sym; cache.f0 = f0; cache.dyn = dyn; cache.pos = pos;
+        cache.tick = tick; cache.valid = true;
         return b;
     }
 

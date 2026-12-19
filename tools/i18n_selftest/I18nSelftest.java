@@ -46,7 +46,7 @@ import java.util.regex.Pattern;
 public class I18nSelftest {
 
   /** Catalog size this build is expected to ship. */
-  private static final int EXPECTED_KEYS = 424;
+  private static final int EXPECTED_KEYS = 453;
 
   /** Markers that cannot occur in any translation, used to prove formatting ran. */
   private static final String S_MARK = "@@S@@";
@@ -187,7 +187,10 @@ want.put("app", Integer.valueOf(2));
     want.put("status", Integer.valueOf(91));
     want.put("dlg", Integer.valueOf(64));
     want.put("about.line", Integer.valueOf(20));
-    want.put("menu", Integer.valueOf(26));
+    want.put("menu", Integer.valueOf(29));
+    want.put("stick", Integer.valueOf(14));
+    want.put("share", Integer.valueOf(7));
+    want.put("perf", Integer.valueOf(5));
     want.put("tuto", Integer.valueOf(1));
     want.put("vb", Integer.valueOf(11));
     want.put("update", Integer.valueOf(12));

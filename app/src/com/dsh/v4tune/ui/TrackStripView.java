@@ -71,6 +71,10 @@ public class TrackStripView extends View {
     private long playhead;
     private int selected = 0;
 
+    /** 演奏模式：整条音轨区铺满屏幕，左列换成头像+歌名，M/S 和编辑手势全部让位 */
+    private boolean perf;
+    private float rRulerH, rHeadW, rMsW, rNameW;
+
     /** horizontal window handed over by the piano roll: same px/tick, same tick at the gutter */
     private boolean windowSet;
     private float viewPpt = 0.25f, viewScroll = 0f, viewLeft = 0f;
@@ -134,6 +138,40 @@ public class TrackStripView extends View {
     public void setListener(Listener l) { listener = l; }
 
     /**
+     * 演奏模式：行高按视口均分（每轨一整行），左列加宽放头像与歌名，M/S 收掉。
+     * 触控只保留时间刻的寻址，避免全屏展示时误改工程。
+     */
+    public void setPerformance(boolean on) {
+        if (perf == on) return;
+        perf = on;
+        if (on) {
+            rRulerH = rulerH; rHeadW = headW; rMsW = msW; rNameW = nameW;
+            rulerH = dp(20f);
+            headW = dp(6f);
+            msW = 0f;
+            nameW = dp(138f);
+        } else {
+            rulerH = rRulerH > 0f ? rRulerH : dp(16f);
+            headW = rHeadW > 0f ? rHeadW : dp(16f);
+            msW = rMsW;
+            nameW = rNameW > 0f ? rNameW : dp(88f);
+        }
+        laneX = headW + msW + nameW;
+        requestLayout();
+        invalidate();
+    }
+
+    public boolean isPerformance() { return perf; }
+
+    /** 行高：普通模式固定 dp，演奏模式把视口（去掉时间刻）均分给各轨 */
+    private float rowHv() {
+        if (!perf) return rowH;
+        int n = Math.max(1, lanes.size());
+        float avail = getHeight() - rulerH - dp(2f);
+        return Math.max(dp(22f), avail / n);
+    }
+
+    /**
      * Edit mode keeps every direct manipulation (M/S, long press menu, time shift).
      * Select mode turns those off so a stray drag cannot change the song; the only
      * gestures left are picking a lane and dragging it to another row.
@@ -167,13 +205,31 @@ public class TrackStripView extends View {
 
     public void followHorizontal(float pxPerTick, float scrollTick, float leftInset) {
         if (pxPerTick <= 0f || Float.isNaN(pxPerTick) || Float.isInfinite(pxPerTick)) return;
-        boolean changed = !windowSet || pxPerTick != viewPpt || scrollTick != viewScroll
-                || leftInset != viewLeft;
+        boolean changed = !windowSet || pxPerTick != viewPpt
+                || (!perf && scrollTick != viewScroll) || leftInset != viewLeft;
         windowSet = true;
         viewPpt = pxPerTick;
-        viewScroll = scrollTick;
+        if (!perf) viewScroll = scrollTick;   // 演奏模式下横向窗口归 centerOn 管，不能被卷帘覆盖
         viewLeft = leftInset;
         if (changed) invalidate();
+    }
+
+    /**
+     * 演奏模式：把 tick 描在可视区中央（去掉左列后的那一段），时间轴从它下面滚过去。
+     * 播放时每帧调用，所以正在响的那颗音符始终停在屏幕中间。
+     */
+    public void centerOn(long tick) {
+        if (!perf || !windowSet) return;
+        int w = getWidth();
+        if (w <= 0) return;
+        float ppt = pxPerTick();
+        if (ppt <= 0f) return;
+        float target = (laneX + w) * 0.5f;
+        float sc = tick - (target - viewLeft) / ppt;
+        if (Math.abs(sc - viewScroll) > 0.5f) {
+            viewScroll = sc;
+            invalidate();
+        }
     }
 
     /** Replaces the lanes and re-measures when the row count changed. */
@@ -194,7 +250,8 @@ public class TrackStripView extends View {
     @Override
     protected void onMeasure(int wSpec, int hSpec) {
         int w = resolveSize(getSuggestedMinimumWidth(), wSpec);
-        int h = (int) (rulerH + rowH * Math.max(1, lanes.size()) + dp(2f));
+        float rh = perf ? dp(44f) : rowH;   // 演奏模式的真实高度由 activity 指定
+        int h = (int) (rulerH + rh * Math.max(1, lanes.size()) + dp(2f));
         setMeasuredDimension(w, resolveSize(h, hSpec));
     }
 
@@ -240,10 +297,10 @@ public class TrackStripView extends View {
         drawRuler(c, w);
         float top = rulerH;
         for (int i = 0; i < lanes.size(); i++) {
-            drawLane(c, i, top + i * rowH, w);
+            drawLane(c, i, top + i * rowHv(), w);
         }
         if (draggingLane && dropIndex >= 0) {   // where the lane will land in select mode
-            float y = rulerH + (dropIndex + (dropIndex > pressed ? 1 : 0)) * rowH;
+            float y = rulerH + (dropIndex + (dropIndex > pressed ? 1 : 0)) * rowHv();
             c.drawLine(laneX, y, w, y, Theme.paint(Theme.ACCENT, dp(2f), false));
         }
         drawPlayhead(c, w);
@@ -288,9 +345,10 @@ public class TrackStripView extends View {
     }
 
     private void drawLane(Canvas c, int i, float top, float w) {
+        if (perf) { drawLanePerf(c, i, top, w); return; }
         Lane ln = lanes.get(i);
         boolean on = i == selected;
-        float bottom = top + rowH;
+        float bottom = top + rowHv();
         c.drawRect(0f, top, w, bottom, Theme.paint(i % 2 == 0 ? 0xFF171B24 : 0xFF14171F, 0f, true));
         c.drawRect(laneX, top, w, bottom, Theme.paint(Theme.withAlpha(ln.color, 0x10), 0f, true));
         if (on) {
@@ -301,7 +359,7 @@ public class TrackStripView extends View {
 
         // index column
         Paint num = Theme.paint(on ? Theme.ACCENT : Theme.TEXT_DIM, dp(10f), true);
-        c.drawText(String.valueOf(i + 1), headW * 0.5f - dp(3f), top + rowH * 0.5f + dp(3.5f), num);
+        c.drawText(String.valueOf(i + 1), headW * 0.5f - dp(3f), top + rowHv() * 0.5f + dp(3.5f), num);
 
         float mLeft = headW + dp(2f);
         float mTop = top + dp(8f);
@@ -335,6 +393,58 @@ public class TrackStripView extends View {
         c.drawLine(0f, bottom, w, bottom, line);
     }
 
+    /**
+     * 演奏模式的一行：左列是「头像 + 歌名 + 歌手」，右侧是这一轨在全曲时间轴上的缩略。
+     * 头像没有每轨立绘素材，用歌手名首字 + 轨色占位（有素材时把这里换成 Bitmap 即可）。
+     */
+    private void drawLanePerf(Canvas c, int i, float top, float w) {
+        Lane ln = lanes.get(i);
+        float rh = rowHv();
+        float bottom = top + rh;
+        boolean on = i == selected;
+
+        c.drawRect(0f, top, w, bottom, Theme.paint(i % 2 == 0 ? 0xFF171B24 : 0xFF14171F, 0f, true));
+        c.drawRect(laneX, top, w, bottom, Theme.paint(Theme.withAlpha(ln.color, 0x14), 0f, true));
+        if (on) c.drawRect(0f, top, dp(2.5f), bottom, accentP);
+
+        // portrait
+        float ph = Math.min(rh - dp(12f), Math.min(dp(46f), laneX - dp(24f)));
+        if (ph < dp(12f)) ph = dp(12f);
+        float px = headW + dp(4f);
+        float py = top + (rh - ph) * 0.5f;
+        r.set(px, py, px + ph, py + ph);
+        c.drawRoundRect(r, dp(7f), dp(7f), Theme.paint(Theme.withAlpha(ln.color, 0x38), 0f, true));
+        c.drawRoundRect(r, dp(7f), dp(7f), Theme.paint(Theme.withAlpha(ln.color, 0xB4), dp(1.2f), false));
+        String tagSrc = ln.sub != null && !ln.sub.isEmpty() ? ln.sub : ln.name;
+        if (tagSrc != null && !tagSrc.isEmpty()) {
+            String one = new String(Character.toChars(tagSrc.codePointAt(0)));
+            Paint ch = Theme.paint(0xFFEAF2FF, Math.min(dp(22f), ph * 0.46f), true);
+            c.drawText(one, px + ph * 0.5f - ch.measureText(one) * 0.5f,
+                    py + ph * 0.5f + ch.getTextSize() * 0.36f, ch);
+        }
+
+        // name column
+        float nx = px + ph + dp(8f);
+        c.save();
+        c.clipRect(nx, top, laneX - dp(4f), bottom);
+        float ts = Math.max(dp(9f), Math.min(dp(13f), rh * 0.26f));
+        String title = ln.name == null || ln.name.isEmpty() ? ("Track " + (i + 1)) : ln.name;
+        c.drawText(title, nx, top + rh * 0.5f - dp(1f), Theme.paint(on ? Theme.ACCENT : Theme.TEXT, ts, true));
+        if (ln.sub != null && !ln.sub.isEmpty()) {
+            c.drawText(ln.sub, nx, top + rh * 0.5f + Math.max(dp(9f), ts * 0.85f),
+                    Theme.paint(Theme.TEXT_DIM, ts * 0.72f, true));
+        }
+        c.restore();
+        c.drawLine(laneX - dp(1f), top, laneX - dp(1f), bottom, line);
+
+        c.save();
+        c.clipRect(laneX, top + dp(2f), w, bottom - dp(2f));
+        drawNotes(c, ln, top, bottom);
+        drawClips(c, ln, top, bottom, w);
+        c.restore();
+        c.drawLine(0f, bottom, w, bottom, line);
+    }
+
     private void drawMs(Canvas c, float x, float y, float box, String label, boolean lit, int litColor) {
         Paint p = Theme.paint(lit ? litColor : Theme.CHIP_BG, 0f, true);
         r.set(x, y, x + box, y + box);
@@ -352,19 +462,27 @@ public class TrackStripView extends View {
             if (k > hi) hi = k;
         }
         if (hi - lo < 6) { int mid = (hi + lo) / 2; lo = mid - 3; hi = mid + 3; }
-        float yTop = top + dp(5f), yBottom = bottom - dp(4f);
-        float h = Math.max(dp(2f), Math.min(dp(5f), (yBottom - yTop) / (hi - lo + 1) * dp(3f)));
-        noteP.setColor(ln.color);
-        noteP.setAlpha(220);
+        float yTop = top + dp(perf ? 4f : 5f), yBottom = bottom - dp(perf ? 4f : 4f);
+        float minH = dp(perf ? 3f : 2f);
+        float maxH = dp(perf ? 9f : 5f);
+        float h = Math.max(minH, Math.min(maxH, (yBottom - yTop) / (hi - lo + 1) * dp(3f)));
+        // 竖直方向只按音高排布，不做纵向跟随：上一版会随当前音高把整行平移，
+        // 换音时整块内容滑动、休止时又弹回原点，看起来就是画面在抖。
         int w = getWidth();
+        c.save();
         for (long[] n : ln.notes) {
             float x0 = xOfTick(n[0]);
             float x1 = xOfTick(n[0] + Math.max(1L, n[1]));
             if (x1 < laneX || x0 > w) continue;
             if (x1 - x0 < dp(2f)) x1 = x0 + dp(2f);
             float y = yBottom - (n[2] - lo) * (yBottom - yTop) / Math.max(1, hi - lo) - h;
+            // 演奏模式下正在响的这一颗提亮，让人一眼看到「现在唱到哪」
+            boolean hot = perf && playhead >= n[0] && playhead < n[0] + Math.max(1L, n[1]);
+            noteP.setColor(hot ? 0xFFFFFFFF : ln.color);
+            noteP.setAlpha(hot ? 255 : 220);
             c.drawRoundRect(x0, y, x1, y + h, dp(1.2f), dp(1.2f), noteP);
         }
+        c.restore();
     }
 
     private void drawClips(Canvas c, Lane ln, float top, float bottom, float w) {
@@ -409,7 +527,7 @@ public class TrackStripView extends View {
 
     private int laneAt(float y) {
         if (y < rulerH) return -1;
-        int i = (int) ((y - rulerH) / rowH);
+        int i = (int) ((y - rulerH) / rowHv());
         return (i >= 0 && i < lanes.size()) ? i : -1;
     }
 
@@ -417,7 +535,7 @@ public class TrackStripView extends View {
         if (x < headW + dp(2f) || x > headW + dp(2f) + dp(13f)) return 0;
         int i = laneAt(y);
         if (i < 0) return 0;
-        float top = rulerH + i * rowH + dp(8f);
+        float top = rulerH + i * rowHv() + dp(8f);
         if (y >= top && y <= top + dp(13f)) return 1;
         if (y >= top + dp(15f) && y <= top + dp(28f)) return 2;
         return 0;
@@ -426,6 +544,22 @@ public class TrackStripView extends View {
     @Override
     public boolean onTouchEvent(MotionEvent e) {
         float x = e.getX(), y = e.getY();
+        if (perf) {   // 展示模式：只允许在时间刻上定位，其余手势一律不接
+            switch (e.getActionMasked()) {
+                case MotionEvent.ACTION_DOWN:
+                    if (y < rulerH) { seeking = true; seekAt(x); invalidate(); }
+                    return true;
+                case MotionEvent.ACTION_MOVE:
+                    if (seeking) { seekAt(x); invalidate(); }
+                    return true;
+                case MotionEvent.ACTION_UP:
+                case MotionEvent.ACTION_CANCEL:
+                    seeking = false;
+                    invalidate();
+                    return true;
+            }
+            return true;
+        }
         switch (e.getActionMasked()) {
             case MotionEvent.ACTION_DOWN: {
                 if (y < rulerH) {                 // the time ruler is the seek area
@@ -463,7 +597,7 @@ public class TrackStripView extends View {
                 if (pressed < 0) return true;
                 if (!editMode) {                 // select mode: reorder only after the lane was picked up
                     if (draggingLane) {
-                        int to = pressed + Math.round(dy / rowH);
+                        int to = pressed + Math.round(dy / rowHv());
                         dropIndex = Math.max(0, Math.min(lanes.size() - 1, to));
                         invalidate();
                     }

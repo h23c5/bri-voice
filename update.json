@@ -1,9 +1,9 @@
 {
-  "versionCode": 120,
-  "versionName": "26H1130V1",
-  "apkUrl": "https://gitee.com/h23c5/bri-voice/releases/download/v26H1130V1/BriVoice-26H1130V1.apk",
-  "sha256": "ee4198f7ea9da6e831567628022b448706c9fcc8632c0c57a7732f8df49af80c",
-  "size": 1256020,
-  "notes": "release 26H1130V1: the take's own spectral drift is damped on the measured-harmonic path. Each phoneme band gets a steady reference (median over the early body, 11 positions), and after the first 10 percent of the note only 30 percent of the recorded drift is kept, so the vowel no longer recedes inside one note. Measured drift in the 600-1200 Hz band per 10 ms: a 6.1 -> 2.6 dB, AU 21.6 -> 5.6 dB, u 7.6 -> 5.7, i 6.1 -> 5.6, AN 6.1 -> 2.6; the second voicebank a 1.7 -> 0.6 dB; formants unchanged, fallbackSegments=0, regenerated=0, minConf=1.000. Note-to-note step a->i 10.1 -> 8.9 dB. Device check: 14-note project played to 16.00 s, i18n PASS 6058/6058 / 424 keys.",
-  "publishedAt": "2026-11-30 21:00:47"
+  "versionCode": 125,
+  "versionName": "26H1219V1",
+  "apkUrl": "https://gitee.com/h23c5/bri-voice/releases/download/v26H1219V1/BriVoice-26H1219V1.apk",
+  "sha256": "61413745a279c85071da5562c292ccbab53fcf22c50d2ea3a28cce7aefcbe12d",
+  "size": 1292884,
+  "notes": "release V26H1219V1：新增 VOCALOID5/6 .vpr 与 VOCALOID7 .vprx 的 ZIP+JSON 工程读写（音符、歌词、轨道、速度、拍号及 DYN/BRE/GEN/BRI/OPE 基础控制）；歌手管理器首屏加入「加入声库」「训练制作声库」入口；保留 BriStick 示例工程停顿音爆音修复与已训练的声源优化。已通过本地 VPR/VPRX 25/25 往返自测并在 Android 模拟器安装启动。注意：音高/表情曲线仅保留基础控制，高级 AI/效果参数不保证保留。",
+  "publishedAt": "2026-12-19 23:36:41"
 }
