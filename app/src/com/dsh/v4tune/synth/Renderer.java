@@ -604,6 +604,12 @@ public class Renderer {
         double bwScale = 1.0;
         double genMul = 1.0;
         double hTarget = 0.0;
+        // WORLDLINE-R style continuous rendering: the native engines already interpolate pitch and
+        // formants, but the summed output gain was applied straight at control rate. A short
+        // one-pole continuity filter keeps phoneme/expression gain changes click-free for all
+        // engines without touching the source, the formant state or the consonant balance.
+        double gainSm = 0.0;
+        double gainCoef = 1.0 - Math.exp(-1.0 / (0.0005 * fs));
 
         for (int i = 0; i < n; i++) {
             while (segIdx < segs.size() - 1 && i >= segs.get(segIdx).s1) segIdx++;
@@ -1019,7 +1025,8 @@ public class Renderer {
                 }
             }
             if (hw > 0.5) hwHi++;
-            out[i] = (float) (y * g);
+            gainSm += (g - gainSm) * gainCoef;
+            out[i] = (float) (y * gainSm);
         }
         lastHarmonicFraction = n > 0 ? hwHi / (double) n : 0.0;
 

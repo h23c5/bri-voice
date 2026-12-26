@@ -2,8 +2,8 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:tools="http://schemas.android.com/tools"
     package="com.bri.voice"
-    android:versionCode="125"
-    android:versionName="26H1219V1">
+    android:versionCode="126"
+    android:versionName="26H1226V1">
 
     <uses-sdk android:minSdkVersion="21" android:targetSdkVersion="34" />
     <uses-permission android:name="android.permission.INTERNET" />

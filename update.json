@@ -1,9 +1,9 @@
 {
-  "versionCode": 125,
-  "versionName": "26H1219V1",
-  "apkUrl": "https://gitee.com/h23c5/bri-voice/releases/download/v26H1219V1/BriVoice-26H1219V1.apk",
-  "sha256": "61413745a279c85071da5562c292ccbab53fcf22c50d2ea3a28cce7aefcbe12d",
+  "versionCode": 126,
+  "versionName": "26H1226V1",
+  "apkUrl": "https://gitee.com/h23c5/bri-voice/releases/download/v26H1226V1/BriVoice-26H1226V1.apk",
+  "sha256": "051c88a848317066f071df9620fee9c838460622c6ac9a16bcc9c755f1295987",
   "size": 1292884,
-  "notes": "release V26H1219V1：新增 VOCALOID5/6 .vpr 与 VOCALOID7 .vprx 的 ZIP+JSON 工程读写（音符、歌词、轨道、速度、拍号及 DYN/BRE/GEN/BRI/OPE 基础控制）；歌手管理器首屏加入「加入声库」「训练制作声库」入口；保留 BriStick 示例工程停顿音爆音修复与已训练的声源优化。已通过本地 VPR/VPRX 25/25 往返自测并在 Android 模拟器安装启动。注意：音高/表情曲线仅保留基础控制，高级 AI/效果参数不保证保留。",
-  "publishedAt": "2026-12-19 23:36:41"
+  "notes": "优化了歌姬引擎",
+  "publishedAt": "2026-12-26 17:13:16"
 }
