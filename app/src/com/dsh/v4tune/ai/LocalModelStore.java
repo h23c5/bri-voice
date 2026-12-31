@@ -2,7 +2,8 @@ package com.dsh.v4tune.ai;
 
 import android.content.Context;
 
-import org.json.JSONObject;
+import android.system.ErrnoException;
+import android.system.Os;
 
 import java.io.File;
 import java.io.FileOutputStream;
@@ -10,7 +11,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
-import java.security.MessageDigest;
+import java.util.concurrent.TimeUnit;
 
 /**
  * Keeps the BriTune-Net weights out of the APK.
@@ -33,15 +34,11 @@ public final class LocalModelStore {
     private static final int READ_TIMEOUT = 30000;
 
     private static LocalTuner.Model cached;
+    private static boolean cachedUser;
+    private static final Object UPDATE_LOCK = new Object();
+    private static long installGeneration;
 
     private LocalModelStore() { }
-
-    public static final class Entry {
-        public String version = "";
-        public long size;
-        public String sha256 = "";
-        public String url = "";
-    }
 
     /** Progress is 0..1000; {@code done} carries either a model or a human readable error. */
     public interface Cb {
@@ -63,7 +60,7 @@ public final class LocalModelStore {
     public static String storedVersion(Context ctx) {
         try {
             File f = versionFile(ctx);
-            if (!f.exists()) return "";
+            if (!f.isFile() || f.length() > 128) return "";
             byte[] b = new byte[(int) f.length()];
             java.io.FileInputStream in = new java.io.FileInputStream(f);
             try { int off = 0; while (off < b.length) { int n = in.read(b, off, b.length - off); if (n <= 0) break; off += n; } }
@@ -74,48 +71,69 @@ public final class LocalModelStore {
         }
     }
 
-    private static void writeVersion(Context ctx, String v) {
+    private static void writeVersion(Context ctx, String value) throws IOException {
+        File stage = File.createTempFile("version-", ".tmp", dir(ctx));
         try {
-            FileOutputStream out = new FileOutputStream(versionFile(ctx));
-            try { out.write(v.getBytes("UTF-8")); } finally { try { out.close(); } catch (Throwable ignored) { } }
-        } catch (Throwable ignored) { }
+            try (FileOutputStream out = new FileOutputStream(stage)) {
+                out.write(value.getBytes("UTF-8"));
+            }
+            replaceAtomically(stage, versionFile(ctx));
+        } finally { stage.delete(); }
     }
 
-    /**
-     * Replaces the downloaded weights with a file the user picked in the system file manager. The
-     * bytes are validated by {@link LocalTuner#load(File)} before they may replace a working model,
-     * and the version marker becomes "imported" so the automatic update check leaves it alone.
-     */
+    /** Import only after the normal model reader accepts the entire staged file. */
     public static synchronized LocalTuner.Model importFrom(Context ctx, InputStream in) throws IOException {
-        File tmp = new File(dir(ctx), "britune-import.tmp");
-        FileOutputStream os = new FileOutputStream(tmp);
+        File stage = File.createTempFile("britune-import-", ".tmp", dir(ctx));
         try {
-            byte[] buf = new byte[16 * 1024];
-            int n;
-            while ((n = in.read(buf)) > 0) os.write(buf, 0, n);
-        } finally {
-            try { os.close(); } catch (Throwable ignored) { }
+            try (FileOutputStream out = new FileOutputStream(stage)) {
+                ModelArtifact.copyBounded(in, out, LocalTuner.MAX_MODEL_BYTES, null);
+                out.getFD().sync();
+            }
+            LocalTuner.Model model = LocalTuner.load(stage);
+            install(ctx, stage, "imported", model);
+            return model;
+        } finally { stage.delete(); }
+    }
+
+    // Same-directory rename is atomic on Android, including over an existing file.
+    // Never delete the installed model or copy directly over it to recover from an I/O error.
+    private static void replaceAtomically(File stage, File target) throws IOException {
+        try { Os.rename(stage.getAbsolutePath(), target.getAbsolutePath()); }
+        catch (ErrnoException e) { throw new IOException("无法替换模型文件", e); }
+    }
+
+    /** Called under the LocalModelStore class lock with a verified staged artifact. */
+    private static void install(Context ctx, File stage, String version, LocalTuner.Model model) throws IOException {
+        File target = file(ctx);
+        File user = userFile(ctx);
+        boolean changesBase = !target.isFile() || target.length() != stage.length()
+                || !ModelArtifact.digest(target).equals(ModelArtifact.digest(stage));
+        // A manual import explicitly selects the chosen weights. A repository refresh of
+        // identical bytes, in contrast, should leave the current learned model active.
+        // If installation fails, restore the previous user selection.
+        File oldUser = null;
+        if ((changesBase || "imported".equals(version)) && user.isFile()) {
+            oldUser = File.createTempFile("britune-user-", ".bak", dir(ctx));
+            try { replaceAtomically(user, oldUser); }
+            catch (IOException e) { oldUser.delete(); throw e; }
         }
-        LocalTuner.Model m;
-        try {
-            m = LocalTuner.load(tmp);
-        } catch (IOException e) {
-            tmp.delete();
+        try { replaceAtomically(stage, target); }
+        catch (IOException e) {
+            if (oldUser != null) {
+                try { replaceAtomically(oldUser, user); }
+                catch (IOException restoreError) { e.addSuppressed(restoreError); cached = null; }
+            }
             throw e;
         }
-        File out = file(ctx);
-        if (out.exists()) out.delete();
-        if (!tmp.renameTo(out)) {
-            copy(tmp, out);
-            tmp.delete();
+        if (oldUser != null) android.util.Log.i("BriVoice-model", "Previous weights kept as " + oldUser.getName());
+        installGeneration++;
+        cached = user.isFile() ? null : model;
+        cachedUser = false;
+        try { writeVersion(ctx, version); }
+        catch (IOException e) {
+            versionFile(ctx).delete();
+            android.util.Log.w("BriVoice-model", "Model installed but version marker could not be written", e);
         }
-        writeVersion(ctx, "imported");
-        // the imported weights must actually be used: self-learning weights belong to the previous
-        // base model (possibly a different architecture), so they are dropped while the dataset
-        // stays around for the next retrain
-        userFile(ctx).delete();
-        forget();
-        return m;
     }
 
     /** weights retrained on-device by {@link SelfLearn}; preferred over the shipped file */
@@ -137,15 +155,17 @@ public final class LocalModelStore {
         if (u.exists() && u.length() > 1024) {
             try {
                 cached = LocalTuner.load(u);
+                cachedUser = true;
                 return cached;
-            } catch (Throwable ignored) {
-                // a half written or stale self-learning file must never lock the user out
-                u.delete();
+            } catch (IOException e) {
+                // Keep the original file for recovery, but do not let it block the base model.
+                android.util.Log.w("BriVoice-model", "Ignoring unreadable user model", e);
             }
         }
         File f = file(ctx);
         if (!f.exists()) throw new IOException("本地调音模型还没下载");
         cached = LocalTuner.load(f);
+        cachedUser = false;
         return cached;
     }
 
@@ -155,23 +175,25 @@ public final class LocalModelStore {
         forget();
     }
 
-    public static synchronized void forget() { cached = null; }
+    public static synchronized void forget() { cached = null; cachedUser = false; }
 
-    public static String installedInfo(Context ctx) {
+    public static synchronized String installedInfo(Context ctx) {
         File f = file(ctx);
         LocalTuner.Model m = null;
         try { m = load(ctx); } catch (Throwable ignored) { }
         int self = SelfLearn.count(SelfLearn.dataFile(ctx, m), m);
         String base = f.exists()
                 ? String.format(java.util.Locale.US, "%.1f KB", f.length() / 1024.0) : "未下载";
-        if (selfTrained(ctx))
+        if (m != null && cachedUser)
             return base + " · 自学习模型（" + self + " 条样本）";
         if (self > 0) return base + " · 待重新训练（" + self + " 条样本）";
         return base;
     }
 
-    public static void delete(Context ctx) {
+    public static synchronized void delete(Context ctx) {
+        installGeneration++;
         file(ctx).delete();
+        versionFile(ctx).delete();
         userFile(ctx).delete();
         SelfLearn.clearAll(ctx);
         forget();
@@ -185,72 +207,63 @@ public final class LocalModelStore {
     public static void ensure(final Context ctx, final boolean force, final Cb cb) {
         new Thread(new Runnable() {
             public void run() {
+                LocalTuner.Model model;
                 try {
-                    if (!force && "imported".equals(storedVersion(ctx)) && installed(ctx)) {
-                        // the user's own weights outrank whatever the repository publishes
-                        LocalTuner.Model m = load(ctx);
-                        cb.progress(1000, "已就绪");
-                        cb.done(m, null);
-                        return;
-                    }
-                    String prevVersion = storedVersion(ctx);
-                    cb.progress(0, "读取模型清单");
-                    Entry e = null;
-                    String listError = null;
-                    try {
-                        e = parse(fetch(MANIFEST_URL + "?t=" + System.currentTimeMillis()));
-                    } catch (Throwable t) {
-                        listError = t.getMessage() == null ? t.toString() : t.getMessage();
-                    }
-                    // a published version is only worth downloading when it differs from what is on
-                    // disk; otherwise every start would pull the same 130 KB again
-                    if (!force && installed(ctx) && (e == null || e.version.length() == 0
-                            || e.version.equals(storedVersion(ctx)))) {
-                        LocalTuner.Model m = load(ctx);
-                        cb.progress(1000, "已就绪");
-                        cb.done(m, null);
-                        return;
-                    }
-                    if (e == null || e.url.length() == 0) {
-                        if (installed(ctx)) {
-                            LocalTuner.Model m = load(ctx);
-                            cb.progress(1000, "离线，使用已下载的模型");
-                            cb.done(m, null);
-                            return;
-                        }
-                        cb.done(null, listError == null ? "模型清单不可用" : ("模型清单不可用：" + listError));
-                        return;
-                    }
-                    File tmp = new File(dir(ctx), "britune-download.tmp");
-                    cb.progress(20, "下载模型 " + (e.size > 0 ? (e.size / 1024) + " KB" : ""));
-                    download(e, tmp, cb);
-                    if (e.sha256.length() == 64) {
-                        String have = sha256(tmp);
-                        if (!have.equalsIgnoreCase(e.sha256)) {
-                            tmp.delete();
-                            cb.done(null, "模型校验失败（sha256 不匹配）");
-                            return;
-                        }
-                    }
-                    File out = file(ctx);
-                    if (out.exists()) out.delete();
-                    if (!tmp.renameTo(out)) {
-                        copy(tmp, out);
-                        tmp.delete();
-                    }
-                    writeVersion(ctx, e.version);
-                    // a new base version invalidates weights self-trained on the old architecture;
-                    // the sample dataset is kept so the user can retrain on the new base
-                    if (!e.version.equals(prevVersion)) userFile(ctx).delete();
-                    forget();
-                    LocalTuner.Model m = load(ctx);
-                    cb.progress(1000, "已就绪");
-                    cb.done(m, null);
-                } catch (Throwable t) {
-                    cb.done(null, String.valueOf(t.getMessage()));
+                    synchronized (UPDATE_LOCK) { model = ensureOnWorker(ctx, force, cb); }
+                } catch (Exception e) {
+                    cb.done(null, e.getMessage() == null ? e.toString() : e.getMessage());
+                    return;
                 }
+                cb.done(model, null);
             }
         }, "local-model").start();
+    }
+
+    private static LocalTuner.Model ensureOnWorker(Context ctx, boolean force, Cb cb) throws IOException {
+        final long generation;
+        final String previous;
+        synchronized (LocalModelStore.class) {
+            previous = storedVersion(ctx);
+            generation = installGeneration;
+            if (!force && "imported".equals(previous) && installed(ctx)) {
+                LocalTuner.Model selected = load(ctx);
+                cb.progress(1000, "已就绪");
+                return selected;
+            }
+        }
+        File stage = null;
+        try {
+            cb.progress(0, "读取模型清单");
+            ModelArtifact e = ModelArtifact.parse(fetch(MANIFEST_URL));
+            if (!force && e.version.equals(previous)) {
+                try {
+                    e.verify(file(ctx));
+                    LocalTuner.Model selected = load(ctx);
+                    cb.progress(1000, "已就绪");
+                    return selected;
+                } catch (IOException ignored) { /* repair a missing or unreadable local file */ }
+            }
+            stage = File.createTempFile("britune-download-", ".tmp", dir(ctx));
+            cb.progress(20, "下载 " + e.name);
+            download(e, stage, cb);
+            LocalTuner.Model model = e.verify(stage);
+            synchronized (LocalModelStore.class) {
+                if (generation != installGeneration) throw new IOException("下载期间模型已变更，请重新检查更新");
+                install(ctx, stage, e.version, model);
+                model = load(ctx);
+            }
+            cb.progress(1000, "已就绪");
+            return model;
+        } catch (IOException failure) {
+            if (!force && installed(ctx)) {
+                try {
+                    LocalTuner.Model fallback = load(ctx);
+                    cb.progress(1000, "仓库更新不可用，继续使用本地模型");
+                    return fallback;
+                } catch (IOException ignored) { /* report the original update error */ }
+            }
+            throw failure;
+        } finally { if (stage != null) stage.delete(); }
     }
 
     /** progress in per-mille, used by the blocking variant below */
@@ -274,99 +287,58 @@ public final class LocalModelStore {
                 latch.countDown();
             }
         });
-        latch.await(150, java.util.concurrent.TimeUnit.SECONDS);
+        if (!latch.await(150, TimeUnit.SECONDS)) throw new IOException("模型下载超时");
         if (out[0] == null)
             throw new IOException(err[0] == null ? "模型下载超时" : err[0]);
         return out[0];
     }
 
-    private static void download(Entry e, File out, Cb cb) throws IOException {
-        HttpURLConnection c = (HttpURLConnection) new URL(e.url).openConnection();
-        c.setConnectTimeout(CONNECT_TIMEOUT);
-        c.setReadTimeout(READ_TIMEOUT);
-        c.setInstanceFollowRedirects(true);
-        c.setUseCaches(false);
-        c.setRequestProperty("User-Agent", "BriVoice-model");
-        int total = c.getContentLength();
-        if (total <= 0 && e.size > 0) total = (int) e.size;
-        InputStream in = c.getInputStream();
-        FileOutputStream os = new FileOutputStream(out);
-        byte[] buf = new byte[16 * 1024];
-        long got = 0;
-        int n, last = -1;
-        while ((n = in.read(buf)) > 0) {
-            os.write(buf, 0, n);
-            got += n;
-            if (total > 0) {
-                int permille = 20 + (int) (got * 960L / total);
-                if (permille >= 1000) permille = 980;
-                if (permille / 10 != last / 10) { last = permille; cb.progress(permille, "下载模型"); }
-            }
-        }
-        os.close();
-        in.close();
-        c.disconnect();
-        if (got < 1024) throw new IOException("模型文件过小");
-    }
-
-    private static Entry parse(String json) {
-        if (json == null) return null;
+    private static void download(ModelArtifact e, File out, Cb cb) throws IOException {
+        HttpURLConnection c = openResponse(e.url);
         try {
-            JSONObject o = new JSONObject(json.trim());
-            Entry e = new Entry();
-            e.version = o.optString("version", "");
-            e.size = o.optLong("size", 0);
-            e.sha256 = o.optString("sha256", "").toLowerCase(java.util.Locale.US);
-            e.url = o.optString("url", "");
-            if (e.url.length() == 0) return null;
-            return e;
-        } catch (Throwable t) {
-            return null;
+            int declared = c.getContentLength();
+            if (declared >= 0 && declared != e.size) throw new IOException("下载大小与清单不符");
+            try (InputStream in = c.getInputStream(); FileOutputStream stream = new FileOutputStream(out)) {
+                long got = ModelArtifact.copyBounded(in, stream, e.size,
+                        count -> cb.progress(20 + (int) (count * 960L / e.size), "下载模型"));
+                if (got != e.size) throw new IOException("模型下载不完整");
+                stream.getFD().sync();
+            }
+        } finally { c.disconnect(); }
+    }
+
+    private static String fetch(String url) throws IOException {
+        HttpURLConnection c = openResponse(url);
+        try (InputStream in = c.getInputStream();
+             java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream()) {
+            ModelArtifact.copyBounded(in, out, ModelArtifact.MAX_MANIFEST_BYTES, null);
+            return out.toString("UTF-8");
+        } finally { c.disconnect(); }
+    }
+
+    private static HttpURLConnection openResponse(String address) throws IOException {
+        URL url = new URL(address);
+        for (int redirects = 0; redirects <= 4; redirects++) {
+            ModelArtifact.requireHttps(url.toString());
+            HttpURLConnection c = (HttpURLConnection) url.openConnection();
+            c.setConnectTimeout(CONNECT_TIMEOUT);
+            c.setReadTimeout(READ_TIMEOUT);
+            c.setInstanceFollowRedirects(false);
+            c.setUseCaches(false);
+            c.setRequestProperty("User-Agent", "BriVoice-model");
+            c.setRequestProperty("Accept-Encoding", "identity");
+            c.setRequestProperty("Cache-Control", "no-cache");
+            boolean keep = false;
+            try {
+                int code = c.getResponseCode();
+                if (code == 200) { keep = true; return c; }
+                if (code != 301 && code != 302 && code != 303 && code != 307 && code != 308)
+                    throw new IOException("模型仓库 HTTP " + code);
+                String next = c.getHeaderField("Location");
+                if (next == null || next.isEmpty()) throw new IOException("模型仓库重定向缺少地址");
+                url = new URL(url, next);
+            } finally { if (!keep) c.disconnect(); }
         }
-    }
-
-    private static String fetch(String url) throws Exception {
-        HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
-        c.setConnectTimeout(CONNECT_TIMEOUT);
-        c.setReadTimeout(READ_TIMEOUT);
-        c.setInstanceFollowRedirects(true);
-        c.setUseCaches(false);
-        c.setRequestProperty("User-Agent", "BriVoice-model");
-        c.setRequestProperty("Cache-Control", "no-cache");
-        int code = c.getResponseCode();
-        if (code != 200) throw new IOException("HTTP " + code);
-        InputStream in = c.getInputStream();
-        java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
-        byte[] buf = new byte[8 * 1024];
-        int n;
-        while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
-        in.close();
-        c.disconnect();
-        return new String(out.toByteArray(), "UTF-8");
-    }
-
-    private static void copy(File from, File to) throws IOException {
-        InputStream in = new java.io.FileInputStream(from);
-        FileOutputStream os = new FileOutputStream(to);
-        byte[] buf = new byte[16 * 1024];
-        int n;
-        while ((n = in.read(buf)) > 0) os.write(buf, 0, n);
-        in.close();
-        os.close();
-    }
-
-    public static String sha256(File f) throws Exception {
-        MessageDigest md = MessageDigest.getInstance("SHA-256");
-        InputStream in = new java.io.FileInputStream(f);
-        byte[] buf = new byte[64 * 1024];
-        int n;
-        while ((n = in.read(buf)) > 0) md.update(buf, 0, n);
-        in.close();
-        StringBuilder sb = new StringBuilder(64);
-        for (byte b : md.digest()) {
-            sb.append(Character.forDigit((b >> 4) & 0xF, 16));
-            sb.append(Character.forDigit(b & 0xF, 16));
-        }
-        return sb.toString();
+        throw new IOException("模型仓库重定向次数过多");
     }
 }

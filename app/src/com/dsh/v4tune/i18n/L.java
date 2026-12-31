@@ -353,6 +353,10 @@ public final class L {
             "This pack carries no measured samples, so there is nothing to train on. Record a voicebank first.",
             "この声庫には実測サンプルがないため訓練できません。先に録音ウィザードで声庫を作ってください。"},
         {"stick.engine", "BriStick 声带模型", "BriStick fold model", "BriStick 声帯モデル"},
+        {"stick.monitor.close", "关闭声带悬浮窗", "Close vocal-fold overlay", "声帯フロート表示を閉じる"},
+        {"stick.monitor.shown", "已打开声带悬浮窗", "Vocal-fold overlay enabled", "声帯フロート表示をオンにしました"},
+        {"stick.monitor.hidden", "已关闭声带悬浮窗，可在设置重新开启", "Vocal-fold overlay closed; reopen it in Settings", "声帯フロート表示を閉じました。設定で再表示できます"},
+        {"stick.monitor.hint", "播放或试听时显示声门开度、气流与音高。点悬浮窗旁的 × 可直接关闭，再到这里开启。", "Shows glottal opening, airflow and pitch during playback or audition. Use × to close it and this setting to reopen it.", "再生・試聴中の声門開度、気流、音高を表示します。× で閉じ、この設定で再表示できます。"},
     {"stick.entry", "BriStick 声带模型（用这个声库自己的采样训练 · .v4stick）",
             "BriStick fold model (trained on this bank's own samples, .v4stick)",
             "BriStick 声帯モデル（この声庫自身のサンプルで学習・.v4stick）"},
@@ -413,7 +417,7 @@ public final class L {
         {"bank.bri.save.title", "导出模型备份", "Export model bundle", "モデルを書き出す"},
 
         // ------------------------------------------------ start screen (v12.3)
-        {"start.version", "v26H1226V1 · 歌声合成工作站", "v26H1226V1 · singing synthesizer", "v26H1226V1 · 歌声合成ワークステーション"},
+        {"start.version", "v26H1231V1 · 歌声合成工作站", "v26H1231V1 · singing synthesizer", "v26H1231V1 · 歌声合成ワークステーション"},
         {"start.subtitle", "先选一个开始方式。工程、声库和导出的 WAV 都在本机，不会上传。", "Pick how to start. Projects, voicebanks and exported WAVs stay on this device.", "始め方を選んでください。プロジェクト・声庫・書き出した WAV はこの端末内に留まります。"},
         {"start.new", "新建工程", "New project", "新規プロジェクト"},
         {"start.new.sub", "从空白的音轨开始", "Start from an empty track", "空のトラックから始める"},

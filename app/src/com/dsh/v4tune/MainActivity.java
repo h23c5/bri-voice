@@ -261,6 +261,7 @@ public class MainActivity extends Activity implements PianoRollView.Listener {
     private float charSize = 0.42f;
     /** live vocal-fold picture in the lower right corner (optional) */
     private com.dsh.v4tune.ui.FoldMonitorView foldMonitor;
+    private View foldMonitorClose;
     private boolean foldMonitorOn = false;
     /** wall clock until which a BriStick audition is still audible; drives the monitor */
     private volatile long foldAuditionUntilMs = 0L;
@@ -585,7 +586,21 @@ public class MainActivity extends Activity implements PianoRollView.Listener {
         folp.gravity = Gravity.BOTTOM | Gravity.END;
         folp.setMargins(0, 0, dp(8), dp(32));
         outer.addView(foldMonitor, folp);
-        foldMonitor.setVisibility(foldMonitorOn ? View.VISIBLE : View.GONE);
+        TextView closeFold = new TextView(this);
+        closeFold.setText("×");
+        closeFold.setTextSize(20f);
+        closeFold.setTextColor(Theme.TEXT);
+        closeFold.setGravity(Gravity.CENTER);
+        closeFold.setBackground(Theme.button(this, false));
+        closeFold.setContentDescription(L.t("stick.monitor.close"));
+        closeFold.setFocusable(true);
+        closeFold.setOnClickListener(v -> setFoldMonitorEnabled(false));
+        FrameLayout.LayoutParams closeLp = new FrameLayout.LayoutParams(dp(48), dp(48));
+        closeLp.gravity = Gravity.BOTTOM | Gravity.END;
+        closeLp.setMargins(0, 0, dp(8), dp(106));
+        outer.addView(closeFold, closeLp);
+        foldMonitorClose = closeFold;
+        applyFoldMonitorVisibility();
         if (performing) applyPerformanceLayout(true);
         return outer;
     }
@@ -4727,9 +4742,16 @@ public class MainActivity extends Activity implements PianoRollView.Listener {
 
     /** applies the setting to the live view (null before the UI exists) */
     private void applyFoldMonitorVisibility() {
-        if (foldMonitor == null) return;
-        foldMonitor.setVisibility(foldMonitorOn ? View.VISIBLE : View.GONE);
-        if (foldMonitorOn) foldMonitor.invalidate();
+        int visibility = foldMonitorOn ? View.VISIBLE : View.GONE;
+        if (foldMonitor != null) foldMonitor.setVisibility(visibility);
+        if (foldMonitorClose != null) foldMonitorClose.setVisibility(visibility);
+    }
+
+    private void setFoldMonitorEnabled(boolean on) {
+        foldMonitorOn = on;
+        getSharedPreferences("brivoice", MODE_PRIVATE).edit().putBoolean("foldmonitor", on).apply();
+        applyFoldMonitorVisibility();
+        status(L.t(on ? "stick.monitor.shown" : "stick.monitor.hidden"));
     }
 
     private void stickDialog() {
@@ -7973,7 +7995,9 @@ public class MainActivity extends Activity implements PianoRollView.Listener {
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
         box.setPadding(dp(18), dp(8), dp(18), dp(8));
-        box.addView(label("BriTune-Net v3：88-256-128-13 全连接网络（57,357 参数），纯 Java 在本机推理，不联网也能调音。"));
+        box.addView(label("BriTune-Net · 乐谱 → 调音曲线 · Android 本机 CPU（下载后可离线）"));
+        String version = com.dsh.v4tune.ai.LocalModelStore.storedVersion(this);
+        if (!version.isEmpty()) box.addView(label("已安装版本：" + ("imported".equals(version) ? "手动导入" : version)));
         box.addView(label("训练数据：按通用中文调音策略合成的参数偏移样本，按歌切分验证集；每槽 16 维音符特征（含小节拍点/强拍/反拍/同音重复）+ 8 维全局特征（速度、风格、强度、规模）。"));
         box.addView(label("v3 新增音符内的力度走向与延迟颤音（VIB 起点 0 → 目标深度），并把拍点信息喂给网络；v2 修正了音高表情单位（音分不再被当成 14-bit PIT 值）。"));
         final TextView state = label(localModelState());
@@ -8014,7 +8038,7 @@ public class MainActivity extends Activity implements PianoRollView.Listener {
         importRow.addView(importModel);
         box.addView(importRow);
         com.dsh.v4tune.ui.Dialogs.builder(this)
-                .setTitle("本地调音模型 BriTune-Net")
+                .setTitle("本地模型仓库 · BriTune-Net")
                 .setView(box)
                 .setPositiveButton("下载更新", new DialogInterface.OnClickListener() {
                     public void onClick(DialogInterface d, int w) { downloadLocalModel(state); }
@@ -9795,17 +9819,14 @@ public class MainActivity extends Activity implements PianoRollView.Listener {
         foldChk.setChecked(foldMonitorOn);
         box.addView(foldChk);
         TextView foldDesc = new TextView(this);
-        foldDesc.setText("播放或试听时，右下角会画出两片声带的张开闭合、声门开度曲线和当前音高；选的是声带声库（.v4stick）时，画的就是那个声库训练出来的参数。");
+        foldDesc.setText(L.t("stick.monitor.hint"));
         foldDesc.setTextColor(Theme.TEXT_DIM);
         foldDesc.setTextSize(12f);
         foldDesc.setPadding(dp(4), 0, 0, dp(8));
         box.addView(foldDesc);
         foldChk.setOnCheckedChangeListener(new android.widget.CompoundButton.OnCheckedChangeListener() {
             public void onCheckedChanged(android.widget.CompoundButton b, boolean on) {
-                foldMonitorOn = on;
-                getSharedPreferences("brivoice", MODE_PRIVATE).edit().putBoolean("foldmonitor", on).apply();
-                applyFoldMonitorVisibility();
-                status(on ? "声带实时状态已打开（右下角）" : "声带实时状态已关闭");
+                setFoldMonitorEnabled(on);
             }
         });
 

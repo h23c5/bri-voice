@@ -1,4 +1,8 @@
 {
+ "schema": 1,
+ "id": "britune-net",
+ "task": "score-to-curves",
+ "runtime": "brtn-java",
  "version": "3",
  "name": "BriTune-Net v3",
  "arch": "88-256-128-13",

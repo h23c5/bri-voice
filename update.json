@@ -1,9 +1,9 @@
 {
-  "versionCode": 126,
-  "versionName": "26H1226V1",
-  "apkUrl": "https://gitee.com/h23c5/bri-voice/releases/download/v26H1226V1/BriVoice-26H1226V1.apk",
-  "sha256": "051c88a848317066f071df9620fee9c838460622c6ac9a16bcc9c755f1295987",
-  "size": 1292884,
-  "notes": "优化了歌姬引擎",
-  "publishedAt": "2026-12-26 17:13:16"
+  "versionCode": 127,
+  "versionName": "26H1231V1",
+  "apkUrl": "https://gitee.com/h23c5/bri-voice/releases/download/v26H1231V1/BriVoice-26H1231V1.apk",
+  "sha256": "af65c6bda9e9e024a4dcddfde3e96708abeb4e5a024c5894190183022fd08513",
+  "size": 1296980,
+  "notes": "修复歌手管理器无法滑动；声带悬浮窗新增关闭按钮；本地模型下载增加校验与失败回退。",
+  "publishedAt": "2026-12-31 22:06:12"
 }

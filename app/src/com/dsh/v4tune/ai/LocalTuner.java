@@ -49,6 +49,7 @@ public final class LocalTuner {
     private static final int IN_DIM_V3 = (2 * 2 + 1) * N_FEAT_V3 + 8;
     private static final int CTX = 2;
     private static final int GLOBAL = 8;
+    static final int MAX_MODEL_BYTES = 16 * 1024 * 1024;
 
     /** progress callback: the UI redraws a bar with it, so it must stay cheap */
     public interface Progress {
@@ -72,17 +73,12 @@ public final class LocalTuner {
 
     /** the model file itself is little-endian float32; this is the only place that knows the order */
     public static Model load(File f) throws IOException {
-        byte[] all = new byte[(int) f.length()];
-        FileInputStream in = new FileInputStream(f);
-        try {
-            int off = 0;
-            while (off < all.length) {
-                int n = in.read(all, off, all.length - off);
-                if (n <= 0) break;
-                off += n;
-            }
-        } finally {
-            try { in.close(); } catch (Throwable ignored) { }
+        long size = f.length();
+        if (size < 24 || size > MAX_MODEL_BYTES) throw new IOException("模型文件大小不受支持");
+        byte[] all = new byte[(int) size];
+        try (java.io.DataInputStream in = new java.io.DataInputStream(new FileInputStream(f))) {
+            in.readFully(all);
+            if (in.read() != -1) throw new IOException("模型文件大小在读取时改变");
         }
         ByteBuffer bb = ByteBuffer.wrap(all).order(ByteOrder.LITTLE_ENDIAN);
         if (all.length < 24) throw new IOException("模型文件不完整");
@@ -96,11 +92,13 @@ public final class LocalTuner {
         m.h1 = bb.getInt();
         m.h2 = bb.getInt();
         m.outDim = bb.getInt();
-        if (m.inDim <= 0 || m.h1 <= 0 || m.h2 <= 0 || m.outDim <= 0 || m.inDim > 4096)
+        if (!((m.inDim == 5 * N_FEAT + GLOBAL && m.outDim == 11)
+                || (m.inDim == IN_DIM_V3 && m.outDim == 13)) || m.h1 <= 0 || m.h2 <= 0)
             throw new IOException("模型头无效");
-        int need = 24 + 4 * (m.inDim * 2 + m.inDim * m.h1 + m.h1 + m.h1 * m.h2 + m.h2
-                + m.h2 * m.outDim + m.outDim + m.outDim);
-        if (all.length < need) throw new IOException("模型文件长度不足");
+        long count = 2L * m.inDim + (long) m.inDim * m.h1 + m.h1 + (long) m.h1 * m.h2 + m.h2
+                + (long) m.h2 * m.outDim + 2L * m.outDim;
+        if (count != (size - 24) / 4 || (size - 24) % 4 != 0)
+            throw new IOException("模型文件长度与结构不符");
         m.mu = floats(bb, m.inDim);
         m.sd = floats(bb, m.inDim);
         m.w1 = floats(bb, m.inDim * m.h1);
@@ -113,9 +111,12 @@ public final class LocalTuner {
         return m;
     }
 
-    private static float[] floats(ByteBuffer bb, int n) {
+    private static float[] floats(ByteBuffer bb, int n) throws IOException {
         float[] a = new float[n];
-        for (int i = 0; i < n; i++) a[i] = bb.getFloat();
+        for (int i = 0; i < n; i++) {
+            a[i] = bb.getFloat();
+            if (Float.isNaN(a[i]) || Float.isInfinite(a[i])) throw new IOException("权重包含非有限数值");
+        }
         return a;
     }
 

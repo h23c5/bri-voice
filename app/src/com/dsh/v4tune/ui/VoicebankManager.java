@@ -10,7 +10,6 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.widget.Button;
 import android.widget.LinearLayout;
-import android.widget.ScrollView;
 import android.widget.TextView;
 
 import com.dsh.v4tune.i18n.L;
@@ -103,11 +102,11 @@ public final class VoicebankManager {
             list.addView(bankRow(a, host, v, self));
         }
 
-        ScrollView sc = new ScrollView(a);
-        sc.addView(list, new ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-        LinearLayout.LayoutParams scLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        root.addView(sc, scLp);
+        // Dialogs.builder() wraps this whole root in one FitScrollView. Do NOT add an inner
+        // vertical ScrollView here: nested ScrollViews fight over drag events, so the singer
+        // manager swallowed swipes. One dialog-level scroller handles header, rows and actions.
+        root.addView(list, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         root.addView(sectionLabel(a, L.t("bank.actions")));
         root.addView(actionRow(a,
@@ -144,9 +143,6 @@ public final class VoicebankManager {
         if (w != null) {
             android.util.DisplayMetrics dm = a.getResources().getDisplayMetrics();
             w.setLayout((int) (dm.widthPixels * 0.9f), ViewGroup.LayoutParams.WRAP_CONTENT);
-            int h = (int) (dm.heightPixels * 0.44f);
-            if (h < dp(a, 150f)) h = dp(a, 150f);
-            sc.getLayoutParams().height = h;
         }
         return d;
     }
