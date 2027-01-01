@@ -11,8 +11,6 @@ public final class OptInAndroid {
     public static final String PREFS = "brivoice";
     public static final String PREF_VERSION = "optin.version";
     public static final String PREF_DECISION = "optin.decision";
-    public static final String PREF_ENDPOINT = "optin.endpoint";
-    public static final String PREF_TOKEN = "optin.token";
     private OptInAndroid() { }
 
     public static String versionName(Context ctx) {
@@ -39,14 +37,9 @@ public final class OptInAndroid {
     }
     public static void withdraw(Context ctx, String version) { record(ctx, version, false); }
 
-    public static String endpoint(Context ctx) {
-        String v = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(PREF_ENDPOINT, "");
-        return v != null && v.trim().length() > 0 ? v.trim() : OptIn.DEFAULT_ENDPOINT;
-    }
-    public static String token(Context ctx) {
-        String t = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(PREF_TOKEN, "");
-        return t == null ? "" : t.trim();
-    }
+    /** Fixed to the same CloudBase intake as BriTune. No user-editable address or token. */
+    public static String endpoint(Context ctx) { return OptIn.DEFAULT_ENDPOINT; }
+    public static String token(Context ctx) { return ""; }
     public static File outbox(Context ctx) { return new File(ctx.getFilesDir(), "optin-outbox"); }
     public static int pendingCount(Context ctx) { return OptIn.pendingCount(outbox(ctx)); }
 

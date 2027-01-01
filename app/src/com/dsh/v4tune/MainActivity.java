@@ -8237,45 +8237,6 @@ public class MainActivity extends Activity implements PianoRollView.Listener {
     }
 
     /** Called only after a successful explicit export; never from autosave. */
-    /** Advanced override, matching BriTune optin.endpoint/optin.token prefs (default stays the shared CloudBase intake). */
-    private void showOptInEndpointEditor() {
-        LinearLayout box = new LinearLayout(this);
-        box.setOrientation(LinearLayout.VERTICAL);
-        box.setPadding(dp(18), dp(8), dp(18), dp(4));
-        box.addView(label("默认与 BriTune 共用 CloudBase 接收站。只有自建接收端或本机验收时才修改；非回环地址必须使用 HTTPS。"));
-        box.addView(label("接收地址（POST /api/v1/projects）"));
-        final EditText ep = field(com.dsh.v4tune.optin.OptInAndroid.endpoint(this), false);
-        box.addView(ep);
-        box.addView(label("Bearer Token（可选，默认空）"));
-        final EditText tok = field(com.dsh.v4tune.optin.OptInAndroid.token(this), true);
-        box.addView(tok);
-        com.dsh.v4tune.ui.Dialogs.builder(this)
-                .setTitle("体验计划接收地址（高级）")
-                .setView(box)
-                .setPositiveButton("保存", new DialogInterface.OnClickListener() {
-                    public void onClick(DialogInterface d, int w) {
-                        try {
-                            String good = com.dsh.v4tune.optin.OptIn.validateEndpoint(ep.getText().toString());
-                            String tk = tok.getText().toString().trim();
-                            getSharedPreferences("brivoice", MODE_PRIVATE).edit()
-                                    .putString(com.dsh.v4tune.optin.OptInAndroid.PREF_ENDPOINT, good)
-                                    .putString(com.dsh.v4tune.optin.OptInAndroid.PREF_TOKEN, tk).apply();
-                            status("体验计划接收地址已保存：" + good);
-                        } catch (IllegalArgumentException ex) { status("接收地址无效：" + ex.getMessage()); toast(ex.getMessage()); }
-                    }
-                })
-                .setNeutralButton("恢复默认", new DialogInterface.OnClickListener() {
-                    public void onClick(DialogInterface d, int w) {
-                        getSharedPreferences("brivoice", MODE_PRIVATE).edit()
-                                .remove(com.dsh.v4tune.optin.OptInAndroid.PREF_ENDPOINT)
-                                .remove(com.dsh.v4tune.optin.OptInAndroid.PREF_TOKEN).apply();
-                        status("体验计划接收地址已恢复为与 BriTune 共用的默认站点");
-                    }
-                })
-                .setNegativeButton(L.t("dlg.cancel"), null)
-                .show();
-    }
-
     private void optInAfterExport(final Song snapshot) {
         if (snapshot == null) return;
         final String ver = com.dsh.v4tune.optin.OptInAndroid.versionName(this);
@@ -10054,11 +10015,6 @@ public class MainActivity extends Activity implements PianoRollView.Listener {
             public void onClick(View v) { showExperienceOptInSettings(); }
         });
         optRow.addView(optBtn);
-        Button optEndpoint = small("接收地址…");
-        optEndpoint.setOnClickListener(new View.OnClickListener() {
-            public void onClick(View v) { showOptInEndpointEditor(); }
-        });
-        optRow.addView(optEndpoint);
         box.addView(optRow);
 
         final CheckBox lock = new CheckBox(this);

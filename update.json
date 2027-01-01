@@ -1,9 +1,9 @@
 {
-  "versionCode": 128,
-  "versionName": "27H0101V1",
-  "apkUrl": "https://gitee.com/h23c5/bri-voice/releases/download/v27H0101V1/BriVoice-27H0101V1.apk",
-  "sha256": "d7837e93ab7b0670a6209fa709341ecfdecc1f13b0b80dabc077c14c43fcf081",
+  "versionCode": 129,
+  "versionName": "27H0101V1.1",
+  "apkUrl": "https://gitee.com/h23c5/bri-voice/releases/download/v27H0101V1.1/BriVoice-27H0101V1.1.apk",
+  "sha256": "b7c393aa4b397a98a7e4f3e0d31278e16f986648926d6863108eb0fa727a3a7e",
   "size": 1313364,
-  "notes": "新增与 BriTune 相同的用户体验优化计划和上传格式；加入 BriTune 统一的 v3/v4 调音模型导入导出。",
-  "publishedAt": "2027-01-01 21:12:38"
+  "notes": "移除体验计划的高级设置（接收地址/Token），固定使用与 BriTune 共用的默认服务器。",
+  "publishedAt": "2027-01-01 22:36:23"
 }
