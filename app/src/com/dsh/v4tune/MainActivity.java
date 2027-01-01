@@ -72,7 +72,7 @@ public class MainActivity extends Activity implements PianoRollView.Listener {
     private static final int REQ_OPEN = 1001, REQ_SAVE = 1002, REQ_PACK = 1003, REQ_PACK_DIR = 1004,
             REQ_WAV = 1005, REQ_CHAR = 1007, REQ_TUNE = 1008, REQ_MODEL = 1009, REQ_REC_TAKE = 1012,
             REQ_CUSTOM_SAMPLES = 1010, REQ_CUSTOM_ART = 1011,
-            REQ_BRI_SAVE = 1013, REQ_BRI_OPEN = 1014, REQ_REC = 1015;
+            REQ_BRI_SAVE = 1013, REQ_BRI_OPEN = 1014, REQ_REC = 1015, REQ_MODEL_EXPORT = 1016;
     private com.dsh.v4tune.io.PackStore packStore;
 
     private Song song;
@@ -377,6 +377,17 @@ public class MainActivity extends Activity implements PianoRollView.Listener {
                 public void run() { if (!isFinishing()) showStartScreen(); }
             }, 350L);
         }
+        // First start of each version asks for the BriTune-compatible user-experience programme.
+        // If the onboarding overlay is active, wait until it is finished so the two never stack.
+        ui.postDelayed(new Runnable() {
+            private int attempts = 0;
+            public void run() {
+                if (isFinishing()) return;
+                boolean onboarded = getSharedPreferences("brivoice", MODE_PRIVATE).getBoolean("onboarded", false);
+                if (!onboarded && attempts++ < 20) { ui.postDelayed(this, 800L); return; }
+                maybePromptExperienceOptIn();
+            }
+        }, 2600L);
     }
 
     private void loadDictionary() {
@@ -3980,15 +3991,30 @@ public class MainActivity extends Activity implements PianoRollView.Listener {
     private void importModelFrom(Uri uri) {
         try {
             java.io.InputStream in = ProjectIO.openAny(this, uri);
-            com.dsh.v4tune.ai.LocalModelStore.importFrom(this, in);
+            com.dsh.v4tune.ai.LocalTuner.Model imported = com.dsh.v4tune.ai.LocalModelStore.importFrom(this, in);
             try { in.close(); } catch (Throwable ignored) { }
-            toast("模型已导入");
+            toast("已导入 BriTune BRTN v" + (imported.inDim == 128 ? "4" : "3") + " 调音模型");
             status("本地调音模型已导入：" + localModelState());
             localModelDialog();
         } catch (Throwable t) {
             String m = "模型导入失败：" + t.getMessage();
             status(m);
             toast(m);
+        }
+    }
+
+    /** Writes the validated BRTN bytes into the user-selected SAF document. */
+    private void exportModelTo(Uri uri) {
+        try {
+            byte[] data = com.dsh.v4tune.ai.LocalModelStore.exportBytes(this);
+            java.io.OutputStream out = getContentResolver().openOutputStream(uri, "w");
+            if (out == null) throw new java.io.IOException("无法写入所选位置");
+            try { out.write(data); out.flush(); } finally { try { out.close(); } catch (Throwable ignored) { } }
+            String m = "已导出 BriTune 兼容调音模型（" + data.length + " 字节）";
+            status(m); toast(m);
+        } catch (Throwable t) {
+            String m = "模型导出失败：" + t.getMessage();
+            status(m); toast(m);
         }
     }
 
@@ -6657,6 +6683,7 @@ public class MainActivity extends Activity implements PianoRollView.Listener {
         android.util.Log.i("V4Tune", "onActivityResult req=" + req + " res=" + res + " data=" + (data != null));
         if (res != RESULT_OK || data == null) return;
         if (req == REQ_REC) { startScreenRecord(res, data); return; }
+        // The record-screen intent carries no data URI; it is handled before the URI guard.
         if (req == REQ_CUSTOM_SAMPLES) { addCustomSamples(data); return; }
         Uri uri = null;
         try {
@@ -6699,7 +6726,7 @@ public class MainActivity extends Activity implements PianoRollView.Listener {
             try {
                 ProjectIO.save(this, uri, song);
                 String last = uri.getLastPathSegment();
-                if (ProjectIO.isNativeName(last)) {
+            if (ProjectIO.isNativeName(last)) {
                     currentUri = uri;
                     projectName = projectNameOf(uri);
                     noteRecentUri(uri, projectName);
@@ -6716,6 +6743,7 @@ public class MainActivity extends Activity implements PianoRollView.Listener {
                     status("已导出 " + last + "，可编辑工程为 " + f.getName());
                     toast("已导出；" + Storage.ROOT_NAME + "/projects 里保留了可编辑工程");
                 }
+                optInAfterExport(song.copy());
             } catch (Exception e) {
                 status("保存失败: " + e.getMessage());
             }
@@ -6731,6 +6759,8 @@ public class MainActivity extends Activity implements PianoRollView.Listener {
             audioTuneFrom(uri);
         } else if (req == REQ_MODEL) {
             importModelFrom(uri);
+        } else if (req == REQ_MODEL_EXPORT) {
+            exportModelTo(uri);
         } else if (req == REQ_CUSTOM_ART) {
             loadCustomArt(uri);
         } else if (req == REQ_BRI_SAVE) {
@@ -7016,6 +7046,7 @@ public class MainActivity extends Activity implements PianoRollView.Listener {
     private void exportWav() {
         status("正在渲染音频…");
         final VoiceModel vm = currentVoice;
+        final Song optInSnapshot = song.copy();
         new Thread(new Runnable() {
             public void run() {
                 try {
@@ -7026,6 +7057,7 @@ public class MainActivity extends Activity implements PianoRollView.Listener {
                     final File f = ProjectIO.exportWav(MainActivity.this, projectName, r);
                     ui.post(new Runnable() {
                         public void run() {
+                            optInAfterExport(optInSnapshot);
                             status("已导出 " + f.getAbsolutePath());
                             com.dsh.v4tune.ui.Dialogs.builder(MainActivity.this)
                                     .setTitle("导出成功")
@@ -8000,6 +8032,7 @@ public class MainActivity extends Activity implements PianoRollView.Listener {
         if (!version.isEmpty()) box.addView(label("已安装版本：" + ("imported".equals(version) ? "手动导入" : version)));
         box.addView(label("训练数据：按通用中文调音策略合成的参数偏移样本，按歌切分验证集；每槽 16 维音符特征（含小节拍点/强拍/反拍/同音重复）+ 8 维全局特征（速度、风格、强度、规模）。"));
         box.addView(label("v3 新增音符内的力度走向与延迟颤音（VIB 起点 0 → 目标深度），并把拍点信息喂给网络；v2 修正了音高表情单位（音分不再被当成 14-bit PIT 值）。"));
+        box.addView(label("调音模型与 BriTune 共用 BRTN 小端浮点权重容器：可导入 BriTune 的 v3（88-256-128-13）或 v4（128-256-128-16）模型，也可把当前模型导出为 .bin 交给 BriTune 导入。"));
         final TextView state = label(localModelState());
         box.addView(state);
         final TextView selfLabel = label(selfLearnState());
@@ -8036,6 +8069,19 @@ public class MainActivity extends Activity implements PianoRollView.Listener {
             }
         });
         importRow.addView(importModel);
+        Button exportModel = small("导出当前模型…");
+        exportModel.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                try {
+                    Intent i = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+                    i.addCategory(Intent.CATEGORY_OPENABLE);
+                    i.setType("application/octet-stream");
+                    i.putExtra(Intent.EXTRA_TITLE, "BriVoice-tuner-" + com.dsh.v4tune.optin.OptInAndroid.versionName(MainActivity.this) + ".bin");
+                    startActivityForResult(i, REQ_MODEL_EXPORT);
+                } catch (Throwable t) { status("无法打开导出位置选择器：" + t.getMessage()); }
+            }
+        });
+        importRow.addView(exportModel);
         box.addView(importRow);
         com.dsh.v4tune.ui.Dialogs.builder(this)
                 .setTitle("本地模型仓库 · BriTune-Net")
@@ -8088,6 +8134,172 @@ public class MainActivity extends Activity implements PianoRollView.Listener {
                         }
                     }
                 });
+            }
+        });
+    }
+
+
+    // ---------------------------------------------- BriTune-compatible user-experience programme
+
+    /** First start of this version only; a decision is recorded for both accept and decline. */
+    private void maybePromptExperienceOptIn() {
+        final String ver = com.dsh.v4tune.optin.OptInAndroid.versionName(this);
+        if (ver.length() == 0 || isFinishing()) return;
+        if (!com.dsh.v4tune.optin.OptInAndroid.needsPrompt(this, ver)) {
+            if (com.dsh.v4tune.optin.OptInAndroid.isAccepted(this, ver)
+                    && com.dsh.v4tune.optin.OptInAndroid.pendingCount(this) > 0) flushExperienceOutbox(false);
+            return;
+        }
+        TextView optMsg = new TextView(this);
+        optMsg.setText("是否参加 BriVoice 用户体验优化计划（版本 " + ver + "）？\n"
+                + "同意后，仅在你明确保存/导出工程或导出 WAV 成功后，共享当次的音符、歌词、音素与调音曲线，用于改进调音模型。\n"
+                + "与 BriTune 共用接收服务器和 britune-training-project v1 格式；不含音频、伴奏、文件名、路径、工程名或设备标识，样本编号随机。\n"
+                + "失败仅暂存本机，不影响导出；可在「更多 → 设置 → 用户体验优化计划…」随时撤回，拒绝或撤回后不再上传。");
+        optMsg.setTextColor(Theme.TEXT);
+        optMsg.setTextSize(14f);
+        optMsg.setLineSpacing(dp(2), 1f);
+        optMsg.setPadding(dp(16), dp(6), dp(16), dp(6));
+        LinearLayout optWrap = new LinearLayout(this);
+        optWrap.setOrientation(LinearLayout.VERTICAL);
+        optWrap.addView(optMsg);
+        com.dsh.v4tune.ui.Dialogs.builder(this)
+                .setTitle("用户体验优化计划")
+                .setView(optWrap)
+                .setPositiveButton("同意并参加", new DialogInterface.OnClickListener() {
+                    public void onClick(DialogInterface d, int w) {
+                        com.dsh.v4tune.optin.OptInAndroid.record(MainActivity.this, ver, true);
+                        status("已参加用户体验优化计划：导出成功后会共享匿名训练样本（可随时撤回）");
+                    }
+                })
+                .setNegativeButton("暂不参加", new DialogInterface.OnClickListener() {
+                    public void onClick(DialogInterface d, int w) {
+                        com.dsh.v4tune.optin.OptInAndroid.record(MainActivity.this, ver, false);
+                        status("未参加用户体验优化计划：不会上传任何工程数据");
+                    }
+                })
+                .setCancelable(false)
+                .show();
+    }
+
+    private String optInStateText() {
+        String ver = com.dsh.v4tune.optin.OptInAndroid.versionName(this);
+        String d = com.dsh.v4tune.optin.OptInAndroid.decision(this, ver);
+        int pending = com.dsh.v4tune.optin.OptInAndroid.pendingCount(this);
+        String s = com.dsh.v4tune.optin.OptInAndroid.isAccepted(this, ver)
+                ? "已参加：导出成功后会共享匿名训练样本"
+                : ("declined".equals(d) ? "未参加：不会上传任何数据" : "尚未选择");
+        return s + (pending > 0 ? " · 待上传 " + pending + " 条" : "");
+    }
+
+    /** Settings entry: inspect, join, withdraw, or retry queued samples. */
+    private void showExperienceOptInSettings() {
+        final String ver = com.dsh.v4tune.optin.OptInAndroid.versionName(this);
+        final String d = com.dsh.v4tune.optin.OptInAndroid.decision(this, ver);
+        String msg = "版本：" + ver + "\n状态：" + optInStateText() + "\n\n"
+                + "只在用户明确保存/导出工程或导出 WAV 成功后，把音轨、音符、歌词、音素与调音曲线构造成训练样本；不会上传音频、伴奏、工程文件或调音模型权重。\n\n"
+                + "接收服务器与 BriTune 相同：CloudBase 用户体验样本接收站（POST /api/v1/projects）。\n"
+                + "上传格式：britune-training-project，schemaVersion 1，program ux-optimization。\n"
+                + "不包含：工程名、文件名、路径、设备/用户标识；随机 sampleId 仅用于去重。\n\n"
+                + "撤回会记录为拒绝并停止后续上传；本机待上传样本可在这里重试。";
+        android.app.AlertDialog.Builder b = com.dsh.v4tune.ui.Dialogs.builder(this)
+                .setTitle("用户体验优化计划").setMessage(msg);
+        if (com.dsh.v4tune.optin.OptInAndroid.isAccepted(this, ver)) {
+            b.setPositiveButton(L.t("dlg.close"), null);
+            b.setNeutralButton("撤回并停止上传", new DialogInterface.OnClickListener() {
+                public void onClick(DialogInterface dialog, int w) {
+                    com.dsh.v4tune.optin.OptInAndroid.withdraw(MainActivity.this, ver);
+                    status("已撤回用户体验优化计划：不会上传任何工程数据");
+                    toast("已撤回");
+                }
+            });
+            if (com.dsh.v4tune.optin.OptInAndroid.pendingCount(this) > 0) {
+                b.setNegativeButton("重试待上传", new DialogInterface.OnClickListener() {
+                    public void onClick(DialogInterface dialog, int w) { flushExperienceOutbox(true); }
+                });
+            }
+        } else {
+            b.setPositiveButton("参加并启用上传", new DialogInterface.OnClickListener() {
+                public void onClick(DialogInterface dialog, int w) {
+                    com.dsh.v4tune.optin.OptInAndroid.record(MainActivity.this, ver, true);
+                    status("已参加用户体验优化计划：导出成功后会共享匿名训练样本");
+                    flushExperienceOutbox(true);
+                }
+            });
+            b.setNeutralButton("不参加", new DialogInterface.OnClickListener() {
+                public void onClick(DialogInterface dialog, int w) {
+                    com.dsh.v4tune.optin.OptInAndroid.record(MainActivity.this, ver, false);
+                    status("未参加用户体验优化计划：不会上传任何工程数据");
+                }
+            });
+            b.setNegativeButton(L.t("dlg.close"), null);
+        }
+        b.show();
+    }
+
+    /** Called only after a successful explicit export; never from autosave. */
+    /** Advanced override, matching BriTune optin.endpoint/optin.token prefs (default stays the shared CloudBase intake). */
+    private void showOptInEndpointEditor() {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(18), dp(8), dp(18), dp(4));
+        box.addView(label("默认与 BriTune 共用 CloudBase 接收站。只有自建接收端或本机验收时才修改；非回环地址必须使用 HTTPS。"));
+        box.addView(label("接收地址（POST /api/v1/projects）"));
+        final EditText ep = field(com.dsh.v4tune.optin.OptInAndroid.endpoint(this), false);
+        box.addView(ep);
+        box.addView(label("Bearer Token（可选，默认空）"));
+        final EditText tok = field(com.dsh.v4tune.optin.OptInAndroid.token(this), true);
+        box.addView(tok);
+        com.dsh.v4tune.ui.Dialogs.builder(this)
+                .setTitle("体验计划接收地址（高级）")
+                .setView(box)
+                .setPositiveButton("保存", new DialogInterface.OnClickListener() {
+                    public void onClick(DialogInterface d, int w) {
+                        try {
+                            String good = com.dsh.v4tune.optin.OptIn.validateEndpoint(ep.getText().toString());
+                            String tk = tok.getText().toString().trim();
+                            getSharedPreferences("brivoice", MODE_PRIVATE).edit()
+                                    .putString(com.dsh.v4tune.optin.OptInAndroid.PREF_ENDPOINT, good)
+                                    .putString(com.dsh.v4tune.optin.OptInAndroid.PREF_TOKEN, tk).apply();
+                            status("体验计划接收地址已保存：" + good);
+                        } catch (IllegalArgumentException ex) { status("接收地址无效：" + ex.getMessage()); toast(ex.getMessage()); }
+                    }
+                })
+                .setNeutralButton("恢复默认", new DialogInterface.OnClickListener() {
+                    public void onClick(DialogInterface d, int w) {
+                        getSharedPreferences("brivoice", MODE_PRIVATE).edit()
+                                .remove(com.dsh.v4tune.optin.OptInAndroid.PREF_ENDPOINT)
+                                .remove(com.dsh.v4tune.optin.OptInAndroid.PREF_TOKEN).apply();
+                        status("体验计划接收地址已恢复为与 BriTune 共用的默认站点");
+                    }
+                })
+                .setNegativeButton(L.t("dlg.cancel"), null)
+                .show();
+    }
+
+    private void optInAfterExport(final Song snapshot) {
+        if (snapshot == null) return;
+        final String ver = com.dsh.v4tune.optin.OptInAndroid.versionName(this);
+        com.dsh.v4tune.optin.OptInAndroid.onExportAsync(this, snapshot, ver, new com.dsh.v4tune.optin.OptIn.Listener() {
+            public void onState(final String state, final String message) {
+                if ("skipped".equals(state)) return;
+                ui.post(new Runnable() { public void run() {
+                    if ("uploaded".equals(state)) { status("体验优化样本已上传（仅音符与调音参数，不含音频/路径/工程名）"); }
+                    else if ("queued".equals(state)) { status("体验优化样本已暂存本机；可在设置中重试上传"); }
+                    else if ("uploading".equals(state)) { status("正在上传体验优化样本…"); }
+                } });
+            }
+        });
+    }
+
+    private void flushExperienceOutbox(final boolean loudly) {
+        final String ver = com.dsh.v4tune.optin.OptInAndroid.versionName(this);
+        com.dsh.v4tune.optin.OptInAndroid.flushAsync(this, ver, new com.dsh.v4tune.optin.OptIn.Listener() {
+            public void onState(final String state, final String message) {
+                ui.post(new Runnable() { public void run() {
+                    if ("uploaded".equals(state)) { status(message); if (loudly) toast("待上传样本已上传"); }
+                    else if ("queued".equals(state)) { status(message); if (loudly) toast("仍有待上传样本保留在本机"); }
+                    else if ("uploading".equals(state) && loudly) { toast(message); }
+                } });
             }
         });
     }
@@ -9829,6 +10041,25 @@ public class MainActivity extends Activity implements PianoRollView.Listener {
                 setFoldMonitorEnabled(on);
             }
         });
+
+        // BriTune-compatible user-experience programme: accept/withdraw and queued uploads.
+        box.addView(label("用户体验优化计划"));
+        final TextView optDesc = label(optInStateText());
+        optDesc.setTextColor(Theme.TEXT_DIM);
+        optDesc.setTextSize(12f);
+        box.addView(optDesc);
+        LinearLayout optRow = row();
+        Button optBtn = small("用户体验优化计划…");
+        optBtn.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) { showExperienceOptInSettings(); }
+        });
+        optRow.addView(optBtn);
+        Button optEndpoint = small("接收地址…");
+        optEndpoint.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) { showOptInEndpointEditor(); }
+        });
+        optRow.addView(optEndpoint);
+        box.addView(optRow);
 
         final CheckBox lock = new CheckBox(this);
         lock.setText(L.t("set.phoneme.lock"));

@@ -18,3 +18,9 @@
 ## 复测建议
 
 训练效果按歌或独立录音分组留出，避免相邻音频帧泄漏；同一验证歌的两段可以作稳定性复测，不能当作两份独立留出。可增加轻微变速/变调和故意过拟合的负对照，分别记录音高误差、共振峰偏差、清浊音能量与起音时序；报告实测，不凭单一切段判断。
+## 用户体验优化计划与 BriTune 的互操作
+
+- 与 BriTune 1.2 共用接收站：`https://residential-bee-d9fchs11027eaa35-1428039459.ap-shanghai.app.tcloudbase.com/api/v1/projects`，请求体是 `britune-training-project` schemaVersion 1、program `ux-optimization`、随机 UUID `sampleId`。
+- 默认不参加。每个版本首次启动询问；同意后才在用户明确保存/导出工程或成功导出 WAV 后异步上传。只含音轨的音符、歌词、音素与调音曲线，不含音频、伴奏、文件名、路径、工程名或设备标识；网络失败写入应用私有待上传目录并在设置里重试。设置里可随时撤回。
+- 调音模型统一为 BRTN 小端 float32 `.bin`：支持 BriTune v3（88→256→128→13）与 v4 lookahead（128→256→128→16）。导入先校验头/形状/有限值再原子替换；导出先写暂存并用同一加载器回读，再交给用户选择的位置。
+- 本机 Studio 接收站验收见 `docs/USER_EXPERIENCE_AND_TUNER_MODELS.md`；未向公网接收站发送测试样本。

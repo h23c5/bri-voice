@@ -47,6 +47,10 @@ public final class LocalTuner {
     private static final int N_FEAT = 12;          // v2 layout, kept for old weight files
     private static final int N_FEAT_V3 = 16;       // + beat position / strong / off / repeated pitch
     private static final int IN_DIM_V3 = (2 * 2 + 1) * N_FEAT_V3 + 8;
+    /** v4 lookahead layout from BriTune: 24 features x 5 context slots + 8 globals, 16 outputs. */
+    private static final int N_FEAT_V4 = 24;
+    public static final int IN_DIM_V4 = (2 * 2 + 1) * N_FEAT_V4 + 8;
+    public static final int OUT_DIM_V4 = 16;
     private static final int CTX = 2;
     private static final int GLOBAL = 8;
     static final int MAX_MODEL_BYTES = 16 * 1024 * 1024;
@@ -59,6 +63,8 @@ public final class LocalTuner {
 
     /** one loaded model; immutable after {@link #load(File)} */
     public static final class Model {
+        /** BRTN header version as read; preserved on export (BriTune v4 weights use 4). */
+        public int version = 1;
         public int inDim, h1, h2, outDim;
         public float[] mu, sd, w1, b1, w2, b2, w3, b3, outScale;
 
@@ -87,13 +93,14 @@ public final class LocalTuner {
         if (magic[0] != 'B' || magic[1] != 'R' || magic[2] != 'T' || magic[3] != 'N')
             throw new IOException("不是 BriTune 模型文件");
         Model m = new Model();
-        bb.getInt();                       // version
+        m.version = bb.getInt();           // BRTN layout version (1..4); preserved on export
         m.inDim = bb.getInt();
         m.h1 = bb.getInt();
         m.h2 = bb.getInt();
         m.outDim = bb.getInt();
-        if (!((m.inDim == 5 * N_FEAT + GLOBAL && m.outDim == 11)
-                || (m.inDim == IN_DIM_V3 && m.outDim == 13)) || m.h1 <= 0 || m.h2 <= 0)
+        if (!((m.inDim == 5 * N_FEAT + GLOBAL && m.outDim == 11 && m.h1 > 0 && m.h2 > 0)
+                || (m.inDim == IN_DIM_V3 && m.h1 == 256 && m.h2 == 128 && m.outDim == 13)
+                || (m.inDim == IN_DIM_V4 && m.h1 == 256 && m.h2 == 128 && m.outDim == OUT_DIM_V4)))
             throw new IOException("模型头无效");
         long count = 2L * m.inDim + (long) m.inDim * m.h1 + m.h1 + (long) m.h1 * m.h2 + m.h2
                 + (long) m.h2 * m.outDim + 2L * m.outDim;
@@ -126,7 +133,7 @@ public final class LocalTuner {
                 + m.h2 * m.outDim + m.outDim + m.outDim);
         ByteBuffer bb = ByteBuffer.allocate(bytes).order(ByteOrder.LITTLE_ENDIAN);
         bb.put(new byte[]{'B', 'R', 'T', 'N'});
-        bb.putInt(1);
+        bb.putInt(m.version > 0 ? m.version : 1);
         bb.putInt(m.inDim);
         bb.putInt(m.h1);
         bb.putInt(m.h2);
@@ -210,6 +217,15 @@ public final class LocalTuner {
 
     /** true when the loaded file was trained with the v3 layout; features must match it exactly */
     static boolean isV3(Model m) { return m != null && m.inDim == IN_DIM_V3; }
+    public static boolean isV4(Model m) { return m != null && m.inDim == IN_DIM_V4 && m.outDim == OUT_DIM_V4; }
+
+    /** Exact architectures accepted by BriTune ModelStore.importCustom (v3 or lookahead v4). */
+    public static boolean isBriTuneModel(Model m) {
+        if (m == null) return false;
+        boolean v3 = m.inDim == 88 && m.h1 == 256 && m.h2 == 128 && m.outDim == 13;
+        boolean v4 = m.inDim == 128 && m.h1 == 256 && m.h2 == 128 && m.outDim == 16;
+        return v3 || v4;
+    }
 
     /** one note's 12 features; kept identical to the training script, do not reorder */
     private static void noteFeatures(List<Note> ns, int i, float[] out, int at) {
@@ -268,18 +284,63 @@ public final class LocalTuner {
 
     /** the full input for note {@code i}: 12 (v2) or 16 (v3) features x 5 context slots */
     static float[] features(List<Note> ns, int i, Model m) {
-        boolean v3 = isV3(m);
-        int nf = v3 ? N_FEAT_V3 : N_FEAT;
-        float[] x = new float[v3 ? IN_DIM_V3 : 5 * N_FEAT + GLOBAL];
+        return features(ns, i, m, null);
+    }
+
+    /** v4 carries 8 extra cross-note features per slot; its first 16 stay identical to v3. */
+    static float[] features(List<Note> ns, int i, Model m, float[][] v4) {
+        boolean v4m = isV4(m), v3 = isV3(m);
+        int nf = v4m ? N_FEAT_V4 : (v3 ? N_FEAT_V3 : N_FEAT);
+        float[] x = new float[v4m ? IN_DIM_V4 : (v3 ? IN_DIM_V3 : 5 * N_FEAT + GLOBAL)];
         int ctxSpan = CTX * 2 + 1;
         for (int c = 0; c < ctxSpan; c++) {
             int j = i + c - CTX;
             if (j < 0) j = 0;
             if (j > ns.size() - 1) j = ns.size() - 1;
-            if (v3) noteFeaturesV3(ns, j, x, c * nf);
+            if (v3 || v4m) noteFeaturesV3(ns, j, x, c * nf);
             else noteFeatures(ns, j, x, c * nf);
+            if (v4m) for (int k = 0; k < 8; k++) x[c * nf + N_FEAT_V3 + k] = v4 == null ? 0f : v4[j][k];
         }
         return x;
+    }
+
+    /** Same 8 cross-note inputs as BriTune v4: phrase boundaries/position, gap, lyric onset/vowel. */
+    static float[][] v4Context(List<Note> ns) {
+        int n = ns.size();
+        float[][] out = new float[n][8];
+        if (n == 0) return out;
+        boolean[] brk = new boolean[n + 1];
+        brk[0] = true;
+        for (int i = 1; i < n; i++) {
+            Note a = ns.get(i - 1);
+            long gap = ns.get(i).pos - (a.pos + a.dur);
+            brk[i] = gap >= 480 || TunerLingo.endsPhrase(a.lyric);
+        }
+        int s = 0;
+        while (s < n) {
+            int e = s;
+            while (e + 1 < n && !brk[e + 1]) e++;
+            int peak = s;
+            for (int k = s; k <= e; k++) if (ns.get(k).key > ns.get(peak).key) peak = k;
+            for (int k = s; k <= e; k++) {
+                Note a = ns.get(k);
+                long gapB = k > 0 ? Math.max(0, a.pos - (ns.get(k - 1).pos + ns.get(k - 1).dur)) : 0;
+                long gapA = k + 1 < n ? Math.max(0, ns.get(k + 1).pos - (a.pos + a.dur)) : 480;
+                String syl = TunerLingo.syllable(a.lyric);
+                int ini = syl == null ? 0 : TunerLingo.initialClass(syl);
+                int vow = syl == null ? 0 : TunerLingo.vowelClass(syl);
+                out[k][0] = brk[k] ? 1f : 0f;
+                out[k][1] = k == e ? 1f : 0f;
+                out[k][2] = e > s ? (k - s) / (float) (e - s) : 0f;
+                out[k][3] = (float) Math.max(-1.0, Math.min(1.0, (ns.get(peak).key - a.key) / 12.0));
+                out[k][4] = (float) Math.min(1.0, gapB / 480.0);
+                out[k][5] = (float) Math.min(1.0, gapA / 480.0);
+                out[k][6] = ini / 4f;
+                out[k][7] = vow / 3f;
+            }
+            s = e + 1;
+        }
+        return out;
     }
 
     /** input vector after per-feature mean/std normalisation, with the globals written in */
@@ -374,6 +435,8 @@ public final class LocalTuner {
         float itn = Math.max(0.2f, Math.min(1.2f, intensity));
         float mul = Math.max(0f, Math.min(1.5f, strength));
         boolean v3 = isV3(m);
+        boolean v4 = isV4(m);
+        float[][] ctx = v4 ? v4Context(ns) : null;
 
         Map<String, List<double[]>> curves = new LinkedHashMap<String, List<double[]>>();
         for (int i = 0; i < CURVE_IDS.length; i++)
@@ -381,7 +444,7 @@ public final class LocalTuner {
 
         for (int i = 0; i < total; i++) {
             Note n = ns.get(i);
-            float[] x = features(ns, i, m);
+            float[] x = features(ns, i, m, ctx);
             float[] d = infer(m, x, tempo, st, itn, total);
             long start = n.pos, end = n.pos + n.dur;
 
@@ -417,6 +480,15 @@ public final class LocalTuner {
                 addPoint(curves.get("VIB"), p, 9, start, d[6] * mul);
             }
             addPoint(curves.get("GEN"), p, 5, start, d[10] * mul);
+            if (v4) {
+                // v4 end-of-note heads (13=DYN, 14=VIB, 15=BRE), as in BriTune LocalTuner.
+                double dynEnd = d[13] * mul;
+                if (Math.abs(dynEnd) >= 0.5) addPoint(curves.get("DYN"), p, 0, end, dynEnd);
+                double vibEnd = d[14] * mul;
+                if (Math.abs(vibEnd) >= 0.5) addPoint(curves.get("VIB"), p, 9, end, vibEnd);
+                double breEnd = d[15] * mul;
+                if (Math.abs(breEnd) >= 0.5) addPoint(curves.get("BRE"), p, 1, end, breEnd);
+            }
             // pitch: a scoop into the note, back to the note's own pitch, then a release at the
             // tail. The two zero points in between matter: PIT is a continuous curve, so writing
             // only the two ends would smear one long slide across the whole note (audible drift)

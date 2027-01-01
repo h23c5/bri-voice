@@ -6,6 +6,7 @@ import android.system.ErrnoException;
 import android.system.Os;
 
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -90,8 +91,42 @@ public final class LocalModelStore {
                 out.getFD().sync();
             }
             LocalTuner.Model model = LocalTuner.load(stage);
+            if (!briTuneShape(model)) throw new IOException("不支持此调音模型结构：支持 BriTune BRTN v3 (88-256-128-13) 与 v4 (128-256-128-16) BRTN 权重文件");
             install(ctx, stage, "imported", model);
             return model;
+        } finally { stage.delete(); }
+    }
+
+    /** Exactly the two architectures accepted by BriTune ModelStore.importCustom. */
+    public static boolean briTuneShape(LocalTuner.Model m) { return LocalTuner.isBriTuneModel(m); }
+
+    /**
+     * Serializes the currently active model as the same BRTN little-endian float32 layout
+     * BriTune imports. The bytes are written to a staging file and read back through the real
+     * loader before any user-selected export destination receives them.
+     */
+    public static synchronized byte[] exportBytes(Context ctx) throws IOException {
+        LocalTuner.Model model = load(ctx);
+        if (!briTuneShape(model)) throw new IOException("当前模型不是 BriTune 支持的 v3/v4 BRTN 结构");
+        File stage = File.createTempFile("britune-export-", ".bin", ctx.getCacheDir());
+        try {
+            LocalTuner.save(model, stage);
+            LocalTuner.Model back = LocalTuner.load(stage);
+            if (!briTuneShape(back) || back.inDim != model.inDim || back.outDim != model.outDim)
+                throw new IOException("导出校验失败：重读模型结构不一致");
+            long len = stage.length();
+            if (len <= 24 || len > LocalTuner.MAX_MODEL_BYTES) throw new IOException("导出模型大小异常");
+            byte[] data = new byte[(int) len];
+            try (FileInputStream in = new FileInputStream(stage)) {
+                int off = 0;
+                while (off < data.length) {
+                    int n = in.read(data, off, data.length - off);
+                    if (n <= 0) break;
+                    off += n;
+                }
+                if (off != data.length) throw new IOException("导出回读不完整");
+            }
+            return data;
         } finally { stage.delete(); }
     }
 

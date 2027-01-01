@@ -1,9 +1,9 @@
 {
-  "versionCode": 127,
-  "versionName": "26H1231V1",
-  "apkUrl": "https://gitee.com/h23c5/bri-voice/releases/download/v26H1231V1/BriVoice-26H1231V1.apk",
-  "sha256": "af65c6bda9e9e024a4dcddfde3e96708abeb4e5a024c5894190183022fd08513",
-  "size": 1296980,
-  "notes": "修复歌手管理器无法滑动；声带悬浮窗新增关闭按钮；本地模型下载增加校验与失败回退。",
-  "publishedAt": "2026-12-31 22:06:12"
+  "versionCode": 128,
+  "versionName": "27H0101V1",
+  "apkUrl": "https://gitee.com/h23c5/bri-voice/releases/download/v27H0101V1/BriVoice-27H0101V1.apk",
+  "sha256": "d7837e93ab7b0670a6209fa709341ecfdecc1f13b0b80dabc077c14c43fcf081",
+  "size": 1313364,
+  "notes": "新增与 BriTune 相同的用户体验优化计划和上传格式；加入 BriTune 统一的 v3/v4 调音模型导入导出。",
+  "publishedAt": "2027-01-01 21:12:38"
 }
